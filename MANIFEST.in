@@ -1,0 +1,2 @@
+include CHANGELOG.md USING-SMALL-HOURS.md architecture.svg
+recursive-include tests *.py

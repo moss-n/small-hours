@@ -10,6 +10,7 @@ First the place in a tool's history, as a function. Then the whole server agains
 server (canned-model.py, beside this file), with a made-up tool that sends its whole history with
 every request, as Pi and OpenCode do. Exit code 0 when every check comes out as expected.
 """
+import ast
 import http.client
 import http.server
 import io
@@ -1360,6 +1361,76 @@ if os.path.exists(changelog):
     with io.open(changelog, encoding="utf-8") as f:
         newest = next((l.strip() for l in f if l.startswith("## ")), "")
 check("the newest entry of CHANGELOG.md is this version", newest == "## " + mp.__version__ or newest.startswith("## %s " % mp.__version__), newest)
+
+# ---- the package ---------------------------------------------------------------------------------
+# pyproject.toml is read as text, so that these checks run on every Python the proxy runs on; where
+# Python has a reader of TOML (3.11 and later), the file must be valid TOML as well.
+pyproject = ""
+if os.path.exists(os.path.join(PROXY_DIR, "pyproject.toml")):
+    with io.open(os.path.join(PROXY_DIR, "pyproject.toml"), encoding="utf-8") as f:
+        pyproject = f.read()
+try:
+    import tomllib
+    try:
+        tomllib.loads(pyproject)
+        toml_ok = True
+    except tomllib.TOMLDecodeError:
+        toml_ok = False
+except ImportError:
+    toml_ok = True
+
+
+def has_line(pattern):
+    return re.search(pattern, pyproject, re.M) is not None
+
+
+def defines(path, name):
+    """Whether the Python file at PATH defines a function NAME at its top level (read, not imported)."""
+    if not os.path.exists(path):
+        return False
+    with io.open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    return any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body)
+
+
+def as_command(module, command, *args):
+    """Runs MODULE's main() as an installed command runs it: imported, with ARGS on its command line."""
+    code = "import sys; sys.path.insert(0, %r); sys.argv = %r; import %s; %s.main()" % (PROXY_DIR, [command] + list(args), module, module)
+    return subprocess.run([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+
+
+check("pyproject.toml names the package small-hours, takes its version from small_hours.__version__, and needs Python 3.9 "
+      "or later and no other package",
+      toml_ok and has_line(r'^name = "small-hours"$') and has_line(r'^dynamic = \["version"\]$')
+      and has_line(r'^version = \{ ?attr = "small_hours\.__version__" ?\}$') and has_line(r'^requires-python = ">=3\.9"$')
+      and has_line(r'^license = "MIT"$') and not has_line(r'^dependencies\s*='),
+      pyproject[:300])
+check("the package holds the two files beside the tests' folder, and each of its two commands calls a main() of its file",
+      has_line(r'^py-modules = \["small_hours", "small_hours_try"\]$')
+      and has_line(r'^small-hours = "small_hours:main"$') and has_line(r'^small-hours-try = "small_hours_try:main"$')
+      and defines(os.path.join(PROXY_DIR, "small_hours.py"), "main") and defines(os.path.join(PROXY_DIR, "small_hours_try.py"), "main"),
+      pyproject[:300])
+done = as_command("small_hours", "small-hours", "--version")
+check("the command small-hours (small_hours.main) says the version, as the file does",
+      done.returncode == 0 and done.stdout.decode().strip() == "small-hours " + mp.__version__, (done.returncode, done.stdout[:200]))
+done = as_command("small_hours_try", "small-hours-try", "--help")
+check("the command small-hours-try (small_hours_try.main) answers --help with its settings",
+      done.returncode == 0 and b"--upstream" in done.stdout and b"--model" in done.stdout, (done.returncode, done.stdout[:200]))
+with io.open(os.path.join(PROXY_DIR, "README.md"), encoding="utf-8") as f:
+    links = re.findall(r"\]\(([^)\s]+)\)", f.read())
+tagged = ("https://github.com/moss-n/small-hours/blob/v%s/" % mp.__version__,
+          "https://raw.githubusercontent.com/moss-n/small-hours/v%s/" % mp.__version__)
+wrong = []
+for link in links:
+    if not link.startswith("https://"):
+        wrong.append(link)
+    elif link.startswith(("https://github.com/moss-n/small-hours/blob/", "https://raw.githubusercontent.com/moss-n/small-hours/")):
+        rest = next((link[len(t):] for t in tagged if link.startswith(t)), None)
+        if rest is None or not os.path.exists(os.path.join(PROXY_DIR, rest.split("#")[0])):
+            wrong.append(link)
+check("every link of README.md is a full address, and one to a file of this repository names this version's tag and a file "
+      "that exists, so that the links hold where the README is shown on its own, as on a package index",
+      bool(links) and not wrong, wrong[:5])
 
 print()
 print("all as expected" if not FAILED else "NOT as expected: %d check(s)" % len(FAILED))

@@ -4,6 +4,9 @@ This guide is for running a coding agent that uses the OpenAI Chat Completions A
 OpenAI-compatible model server (such as llama.cpp's `llama-server` or Ollama) whose model has a small
 context window. It needs only `small_hours.py`: Python 3.9 or later, standard library only, on
 Linux, macOS or Windows (tested on Linux and Windows; see the README's platform support).
+Installed as a package (`pipx install small-hours`), the proxy is the command `small-hours` and the
+self-test the command `small-hours-try`; the files run the same with `python3 small_hours.py` and
+`python3 small_hours_try.py`.
 
 ## What it is
 
@@ -223,7 +226,7 @@ the person watching it. Do not leave such a job running unattended.
 
 | Setting | Value | Why |
 |---|---|---|
-| Where the proxy runs | Inside the isolated environment, beside the agent: in a container of its own, or under a user account of its own (above). `python3 -I small_hours.py` with its settings in the environment | The agent can then neither read the record nor stop or modify the proxy. In the tested configuration it ran as a service inside the agent's virtual machine, under a different user account from the agent's. |
+| Where the proxy runs | Inside the isolated environment, beside the agent: in a container of its own, or under a user account of its own (above). `small-hours`, or `python3 -I small_hours.py`, with its settings in the environment | The agent can then neither read the record nor stop or modify the proxy. In the tested configuration it ran as a service inside the agent's virtual machine, under a different user account from the agent's. |
 | `SMALL_HOURS_UPSTREAM` | host:port of your model server | Plain HTTP, one address. The proxy sends on to the same path the tool asked for. |
 | The address the tool is given | `http://127.0.0.1:8098/v1` (or whatever path it had), in the place of the model server's | Pi: `baseUrl` of the provider in `~/.pi/agent/models.json`. OpenCode 2.3.2: `baseURL` in the provider's `settings` in `opencode.json`. Check the names against your version. |
 | `SMALL_HOURS_LIMIT` | **The window your model server really has, minus room for one more answer and for the request for the notes.** For a window of 65,536: 49,152. Left out, the proxy asks the model server for its window when it starts and takes three quarters of it: llama.cpp says it (at `/props`, `default_generation_settings.n_ctx`). A server that does not say, such as Ollama, needs the number from you, and the proxy does not start without it. With Ollama, take the window the model really runs with (`ollama ps`, the column CONTEXT), not the one it could take (`ollama show`). | Before the request that reaches the limit goes on, one more goes (the notes), which holds the whole memory, the question and the notes' answer: the limit leaves room for that. At 49,152 the largest such request took about 54,600 tokens with its answer. Do not set it lower than you must: every clear costs a request for the notes, a minute or more, and at half that limit the same job was cleared four times as often. There is no built-in number: a limit above the real window would mean that the memory is never cleared, and nothing would say so. |
@@ -231,7 +234,7 @@ the person watching it. Do not leave such a job running unattended.
 | The window the tool is told | What the model server has. Leave it. | With its tidying off, the tool's own history grows far past that window and it goes on sending it: Pi 1.6.0 and OpenCode 2.3.2 both did, up to 1.5 million bytes a request. A tool that refuses to send more than the window it believes in would stop there; that is not tried. |
 | `SMALL_HOURS_RESULT_CHARS` | 12,000 as it comes. `0` switches the cap off. | One result larger than the room left ends a session at the model server. 12,000 characters are about 3,500 tokens. |
 | A limit on one thought, if your model thinks | 2,048 tokens for one answer, with a sentence written where a thought is cut. Every tested run used it (llama.cpp, `LLAMA_ARG_THINK_BUDGET=2048` and `LLAMA_ARG_THINK_BUDGET_MESSAGE`). | A small model works things out in thought at length, and the tool sends earlier thinking back: about a quarter of a full memory was the model's own earlier thinking. Not a need of the proxy: a recommendation. |
-| A model server that acts on `"tool_choice": "required"` and `chat_template_kwargs` | llama.cpp started with `--jinja` acts on both. Ollama (0.40) takes both and acts on neither. | The first makes the answer to the request for the notes the notes and nothing else. The second switches thinking off for that one request. Where the server acts on neither, the model is asked and not held, and it thinks before it writes its notes; in a short try with Ollama and a model of 9 billion parameters the notes still came at the first try every time. A server that refuses such a request outright is not tried. `try_server.py` says in a minute or two how your server and your model do (section 5). |
+| A model server that acts on `"tool_choice": "required"` and `chat_template_kwargs` | llama.cpp started with `--jinja` acts on both. Ollama (0.40) takes both and acts on neither. | The first makes the answer to the request for the notes the notes and nothing else. The second switches thinking off for that one request. Where the server acts on neither, the model is asked and not held, and it thinks before it writes its notes; in a short try with Ollama and a model of 9 billion parameters the notes still came at the first try every time. A server that refuses such a request outright is not tried. `small-hours-try` says in a minute or two how your server and your model do (section 5). |
 | `SMALL_HOURS_ADDR` | `127.0.0.1`, beside the agent. In a container of its own: `0.0.0.0`, on the environment's internal network, with no port published | The proxy has no login of its own. Whoever reaches its port reaches the model server through it. |
 | `SMALL_HOURS_PASS` | Leave it, unless your agent needs another request of the model server's | What goes on besides chat completions, untouched: entries split by commas, each a path with `GET` or `POST` before it (`GET` where none is given). The default is `GET /v1/models, GET /models, GET /props, GET /health`. A list of your own takes its place, so name those again that you still need. `*` lets every GET and POST request through, as an empty value lets none. Where an agent stops on a 404 that names this setting, the record's `not passed on` line says which request it was; add it only if it changes nothing on the model server. |
 | `SMALL_HOURS_LOG` | Leave it, or a file outside the workspace | Not set, the record goes to `small-hours/small-hours.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and macOS, under `%LOCALAPPDATA%` on Windows: on Linux and macOS in a folder with mode 0700 and a file with mode 0600, on Windows with the permissions of `%LOCALAPPDATA%` (by default the user account and the system's administrators). It holds the notes word for word, and the notes quote what the model read: inside the project the agent could read it, and one `git add -A` would publish it. |
@@ -386,11 +389,11 @@ session that began with the same first message has the same name with `-2` after
 | `not passed on` | A request other than a chat completion that `SMALL_HOURS_PASS` does not list; it got a 404. | `method` and `path` say which. A tool that asks for something at its start and stops when it is refused needs it listed. |
 | No `clear` after a long run | The memory never reached the limit, or the tool is not talking to the proxy. | `request` lines at all? Then `tokens` against `limit`. None: the address the tool was given. |
 
-Before you set anything up, `try_server.py` says whether your model server and your model will
-do:
+Before you set anything up, the self-test `small-hours-try` (the file `small_hours_try.py`) says
+whether your model server and your model will do:
 
 ```
-python3 try_server.py --upstream 127.0.0.1:8080 --model NAME
+small-hours-try --upstream 127.0.0.1:8080 --model NAME
 ```
 
 It starts the proxy with a tiny limit and plays the agent tool itself: a made-up job of twelve
@@ -426,7 +429,7 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
   seventh of the total time.
 - **The notes came at the first try** at every clear in testing. With llama.cpp that is the server
   holding the model to the call. Ollama holds it to nothing, and a model of 9 billion parameters
-  still wrote them at the first try each time, in the short made-up job of `try_server.py`.
+  still wrote them at the first try each time, in the short made-up job of `small-hours-try`.
 - **The model stops when its checks pass**, and does no more than they ask (section 3).
 - **Not tested:** macOS, a real job on another model server than llama.cpp (Ollama has had the short
   made-up job only), a third agent tool, a job of more than two hours, a person typing in the

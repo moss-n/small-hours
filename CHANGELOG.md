@@ -3,6 +3,18 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.3.0 (2026-12-08)
+
+- **Installable as a package.** `pipx install small-hours` (or `uv tool install small-hours`)
+  provides two commands: `small-hours`, the proxy, and `small-hours-try`, the self-test. Small
+  Hours still depends on nothing but Python 3.9 or later, and its files can still be copied and run
+  with Python.
+- **`try_server.py` is now `small_hours_try.py`,** so that an installed copy does not put a module
+  with a general name into the environment. What the self-test does is unchanged.
+- The README's links are full addresses at this version's tag, so that they also work where the
+  README is shown on its own, as on the package index.
+- What the proxy does, and the texts the model receives, are unchanged.
+
 ## 0.2.0 (2026-12-08)
 
 - **Sessions survive a restart.** Small Hours now also keeps what it knows of each session (its

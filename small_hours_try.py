@@ -4,7 +4,8 @@
 # The licence is in the file LICENSE beside this one.
 """Does your model server work with Small Hours? A made-up job of a few minutes that says so.
 
-    python3 try_server.py --upstream 127.0.0.1:8080 --model NAME
+    small-hours-try --upstream 127.0.0.1:8080 --model NAME            installed as a package
+    python3 small_hours_try.py --upstream 127.0.0.1:8080 --model NAME   or the file, beside small_hours.py
 
 It starts the proxy (small_hours.py, beside this file) with a small limit in front of your model
 server, and plays the agent tool itself. The job has twelve steps. Each is a call of a made-up tool

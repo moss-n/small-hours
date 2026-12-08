@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "small-hours"
+dynamic = ["version"]
+description = "Keeps one coding-agent job going past a small model's context window: a single-file, standard-library proxy for OpenAI-compatible model servers."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "moss-n" }]
+keywords = ["llm", "local-llm", "llama.cpp", "coding-agent", "context-window", "proxy", "openai-compatible"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/moss-n/small-hours"
+Documentation = "https://github.com/moss-n/small-hours/blob/main/USING-SMALL-HOURS.md"
+Changelog = "https://github.com/moss-n/small-hours/blob/main/CHANGELOG.md"
+Issues = "https://github.com/moss-n/small-hours/issues"
+
+[project.scripts]
+small-hours = "small_hours:main"
+small-hours-try = "small_hours_try:main"
+
+[tool.setuptools]
+py-modules = ["small_hours", "small_hours_try"]
+
+[tool.setuptools.dynamic]
+version = { attr = "small_hours.__version__" }

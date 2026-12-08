@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 small-hours.jsonl
 small-hours-sessions/
+dist/
+build/
+*.egg-info/

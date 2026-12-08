@@ -117,7 +117,10 @@ What stays the model's: what it writes into the notes.
 
 Standard library only. It listens on loopback unless told otherwise, and talks to one address.
 
-    python3 small_hours.py               (--version: the version; --help: the settings in short)
+    small-hours                  installed as a package (pipx install small-hours)
+    python3 small_hours.py       or the file alone, without installing
+
+With --version it says its version, with --help the settings in short.
 
 Settings, from the environment:
   SMALL_HOURS_UPSTREAM (127.0.0.1:8099)
@@ -174,7 +177,7 @@ import sys
 import threading
 import time
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 ADDR = os.environ.get("SMALL_HOURS_ADDR", "127.0.0.1")
 PORT = int(os.environ.get("SMALL_HOURS_PORT", "8098"))
@@ -1445,7 +1448,10 @@ def server_window():
         return None
 
 
-if __name__ == "__main__":
+def main():
+    """The command small-hours, and python3 small_hours.py: reads the settings, checks them, and serves
+    until it is stopped."""
+    global LIMIT                # where it is not set, it is taken from the model server's window here
     parser = argparse.ArgumentParser(
         description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server that keeps one "
                     "agent job going past the model's context window." % __version__,
@@ -1499,3 +1505,7 @@ if __name__ == "__main__":
         Server((ADDR, PORT), Handler).serve_forever()
     except KeyboardInterrupt:
         sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

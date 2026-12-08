@@ -18,7 +18,7 @@ needs no plugin; the agent needs two configuration changes.
 
 ## Architecture
 
-![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server and appends every clear to its record.](architecture.svg)
+![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server and appends every clear to its record.](https://raw.githubusercontent.com/moss-n/small-hours/v0.3.0/architecture.svg)
 
 | Component | Role | Provided by |
 |---|---|---|
@@ -29,7 +29,7 @@ needs no plugin; the agent needs two configuration changes.
 | **Task prompt** | The session's first message: the whole job as ordered steps, each with a command that checks it | The user, for each job |
 
 The components that are set up once can be set up by hand or by a coding assistant following
-[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md).
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md).
 
 The diagram shows the recommended deployment: the model server runs inside the isolated environment,
 and nothing inside it has network access. When the model server has to run elsewhere, for example on
@@ -37,12 +37,12 @@ a host whose GPU the environment cannot use, the environment may reach that serv
 through a filter that admits chat completion requests only. Small Hours is such a filter where it is
 the environment's only route to the server: it forwards chat completions and a short list of
 read-only requests, and refuses the rest of the server's API.
-[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
 isolated environment, do not leave a job running unattended.
 
 ## Requirements
 
-- **Python 3.9 or later.** Standard library only; nothing to install.
+- **Python 3.9 or later.** Standard library only: Small Hours depends on no other package.
 - **An OpenAI-compatible model server.** Tested with llama.cpp's `llama-server` (started with
   `--jinja`) and with Ollama 0.40.
 - **A coding agent** that can use a custom OpenAI-compatible endpoint and whose built-in compaction
@@ -54,13 +54,15 @@ isolated environment, do not leave a job running unattended.
 
 | Platform | Status |
 |---|---|
-| Linux | Tested on Ubuntu 24.04 with Python 3.12: the unit tests, and every run listed under [Tested configuration](#tested-configuration) |
+| Linux | Tested on Ubuntu 24.04 with Python 3.12: the unit tests, and every run listed under [Tested configuration](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#tested-configuration) |
 | Windows | Tested on Windows 10 with Python 3.9: the unit tests |
 | macOS | Not tested. The code has no platform-specific parts other than the record's default location, which on macOS is the same as on Linux |
 
 ## Quick start
 
-On Windows, run Python as `py` or `python` where the commands below say `python3`.
+The commands below are those of the installed package. To run the files instead, write
+`python3 small_hours.py` in place of `small-hours` and `python3 small_hours_try.py` in place of
+`small-hours-try`; on Windows, `py` or `python` in place of `python3`.
 
 ### Once
 
@@ -69,13 +71,21 @@ On Windows, run Python as `py` or `python` where the commands below say `python3
    closing it off. Run the model server inside it where possible; otherwise let the environment
    reach the model server and nothing else. Small Hours removes the point at which a full context
    window used to stop an agent, so an agent with shell access can run for hours without
-   supervision. See [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2.
-2. **Copy `small_hours.py` and `try_server.py`** to where Small Hours will run, as set out in
-   [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2. Nothing needs to be installed.
+   supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2.
+2. **Install Small Hours** where it will run, as set out in
+   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2:
+
+   ```sh
+   pipx install small-hours
+   ```
+
+   This provides two commands: `small-hours`, the proxy, and `small-hours-try`, the self-test.
+   `uv tool install small-hours` does the same. Small Hours depends on nothing but Python, so the
+   two files `small_hours.py` and `small_hours_try.py` can also simply be copied and run.
 3. **Run the self-test** against the model server:
 
    ```sh
-   python3 try_server.py --upstream 127.0.0.1:8080 --model MODEL
+   small-hours-try --upstream 127.0.0.1:8080 --model MODEL
    ```
 
    It takes a minute or two. It acts as an agent working through a synthetic job with a very low
@@ -84,7 +94,7 @@ On Windows, run Python as `py` or `python` where the commands below say `python3
    the history, and the job completes. Nothing the model writes is executed.
 4. **Configure the coding agent:** set its model server endpoint to the address Small Hours listens
    on (by default `http://127.0.0.1:8098/v1`), and turn off its built-in compaction, which would
-   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md) gives the settings for Pi
+   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md) gives the settings for Pi
    and OpenCode.
 
 ### For each job
@@ -92,13 +102,13 @@ On Windows, run Python as `py` or `python` where the commands below say `python3
 1. **Start Small Hours** with the model server's address:
 
    ```sh
-   SMALL_HOURS_UPSTREAM=127.0.0.1:8080 python3 small_hours.py
+   SMALL_HOURS_UPSTREAM=127.0.0.1:8080 small-hours
    ```
 
    In PowerShell:
 
    ```powershell
-   $env:SMALL_HOURS_UPSTREAM = "127.0.0.1:8080"; python small_hours.py
+   $env:SMALL_HOURS_UPSTREAM = "127.0.0.1:8080"; small-hours
    ```
 
    llama.cpp reports its context window, and Small Hours sets its limit to three quarters of it.
@@ -112,7 +122,7 @@ On Windows, run Python as `py` or `python` where the commands below say `python3
    unattended; outside one, supervise it.
 4. **Review the result** when the agent stops, and run the checks. The record holds every clear with
    the notes the model wrote; Small Hours prints its path at startup (see
-   [Configuration](#configuration)). The notes quote what the model read, so handle the record with
+   [Configuration](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#configuration)). The notes quote what the model read, so handle the record with
    the same care as the workspace.
 
 **llama.cpp and Ollama differ in one respect.** llama.cpp enforces the notes request: Small Hours
@@ -201,7 +211,7 @@ Six further functions:
   total (RTX 5080 and RTX 3060 Ti).
 - **Deployment:** Small Hours and the agent in a virtual machine (Ubuntu 24.04, Python 3.12) with no
   network access except to the model server, through a filter that admits chat completion requests
-  only: the alternative deployment of [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2.
+  only: the alternative deployment of [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2.
 - **Agents:** Pi 1.6.0 and OpenCode 2.3.2, each with its built-in compaction off; a limit of 49,152
   tokens.
 - **Job:** unit tests for a 17,000-line application that had none, as twelve steps in one task
@@ -224,7 +234,7 @@ Small Hours behaves the same way on every run. Three things outside it decide th
   no check tests is not enforced.
 - **The limit fits the context window**, and the agent's built-in compaction is off.
 
-[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
 OpenCode configuration, a task-prompt template to give to the assistant that writes the jobs, and
 how to read the record.
 
@@ -233,7 +243,7 @@ how to read the record.
 - **One-shot jobs, not chat.** Only the session's first message is carried across clears. A message
   sent during the session reaches the model once and is not preserved after the next clear.
 - **Not a sandbox.** Small Hours changes what the model receives, not what the agent can do.
-  Isolation is the job of the deployment (see [Architecture](#architecture)).
+  Isolation is the job of the deployment (see [Architecture](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#architecture)).
 - **No authentication.** Small Hours listens on `127.0.0.1` by default. Any client that can reach
   its port can use the model server through it.
 - **Only chat completions are managed.** Requests in other API formats (`/v1/responses`) get no
@@ -271,8 +281,8 @@ how to read the record.
 ## Configuration
 
 All settings are environment variables. Usually only `SMALL_HOURS_UPSTREAM` needs to be set, and
-`SMALL_HOURS_LIMIT` for a server that does not report its context window. `python3 small_hours.py
---version` prints the version, and `--help` a short summary.
+`SMALL_HOURS_LIMIT` for a server that does not report its context window. `small-hours --version`
+prints the version, and `--help` a short summary.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -311,8 +321,9 @@ if the state folder cannot be created or written, with one that names `SMALL_HOU
 
 | File | Description |
 |---|---|
-| `small_hours.py` | The proxy |
-| `try_server.py` | Self-test: reports within a minute or two whether a model server and model work with Small Hours |
+| `small_hours.py` | The proxy; installed, the command `small-hours` |
+| `small_hours_try.py` | Self-test: reports within a minute or two whether a model server and model work with Small Hours; installed, the command `small-hours-try` |
+| `pyproject.toml` | The package's description, for pip and the package index |
 | `USING-SMALL-HOURS.md` | Full guide: deployment, settings, writing task prompts, reading the record |
 | `architecture.svg` | The deployment diagram |
 | `tests/` | Unit tests against a stub model server; no model or GPU required (`python3 -I tests/test_small_hours.py`) |
@@ -321,4 +332,4 @@ if the state folder cannot be created or written, with one that names `SMALL_HOU
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.3.0/LICENSE).
