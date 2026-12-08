@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 610" width="960" height="610" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+  <title id="title">Small Hours: recommended deployment</title>
+  <desc id="desc">An isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The task prompt is the session's first message, sent to the coding agent once. The coding agent sends every request with its full history to Small Hours. Small Hours sends on only what fits under the token limit to the model server, and appends every clear to its record. Small Hours is this project; the environment, the coding agent and the model server are supplied and set up once by the user; the task prompt is written by the user for each job.</desc>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#374151"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="610" rx="16" fill="#ffffff"/>
+
+  <!-- the isolated environment -->
+  <rect x="20" y="20" width="920" height="438" rx="12" fill="#f8fafc" stroke="#475569" stroke-width="2" stroke-dasharray="9 6"/>
+  <text x="40" y="50" font-size="14" font-weight="700" fill="#1f2937">ISOLATED ENVIRONMENT: a container or a virtual machine with no network access</text>
+  <rect x="742" y="33" width="180" height="24" rx="12" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+  <text x="832" y="49.5" font-size="12" font-weight="700" fill="#374151" text-anchor="middle">recommended deployment</text>
+
+  <!-- task prompt: written for each job -->
+  <rect x="40" y="76" width="260" height="78" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="1.8" stroke-dasharray="6 4"/>
+  <text x="56" y="100" font-size="15" font-weight="700" fill="#064e3b">Task prompt</text>
+  <text x="56" y="120" font-size="13" fill="#065f46">the session's first message:</text>
+  <text x="56" y="138" font-size="13" fill="#065f46">ordered steps, each with a check</text>
+  <line x1="150" y1="154" x2="150" y2="198" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <text x="161" y="181" font-size="12" fill="#4b5563">sent once, at session start</text>
+
+  <!-- coding agent -->
+  <rect x="40" y="200" width="220" height="122" rx="10" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.5"/>
+  <text x="56" y="226" font-size="15" font-weight="700" fill="#111827">Coding agent</text>
+  <text x="56" y="247" font-size="13" fill="#374151">Pi, OpenCode, or any agent</text>
+  <text x="56" y="265" font-size="13" fill="#374151">on the Chat Completions API</text>
+  <text x="56" y="285" font-size="13" fill="#374151">base URL: Small Hours</text>
+  <text x="56" y="303" font-size="13" fill="#374151">built-in compaction: off</text>
+
+  <!-- Small Hours -->
+  <rect x="370" y="200" width="220" height="122" rx="10" fill="#1d4ed8" stroke="#1e3a8a" stroke-width="1.5"/>
+  <text x="386" y="228" font-size="17" font-weight="700" fill="#ffffff">Small Hours</text>
+  <text x="386" y="249" font-size="13" fill="#e0e7ff">small_hours.py, one file</text>
+  <text x="386" y="269" font-size="13" fill="#e0e7ff">at the limit, asks for notes,</text>
+  <text x="386" y="287" font-size="13" fill="#e0e7ff">then sends task, notes and</text>
+  <text x="386" y="305" font-size="13" fill="#e0e7ff">next step, not the history</text>
+
+  <!-- model server -->
+  <rect x="700" y="200" width="220" height="122" rx="10" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.5"/>
+  <text x="716" y="226" font-size="15" font-weight="700" fill="#111827">Model server</text>
+  <text x="716" y="247" font-size="13" fill="#374151">OpenAI-compatible:</text>
+  <text x="716" y="265" font-size="13" fill="#374151">llama.cpp, Ollama, ...</text>
+  <text x="716" y="285" font-size="13" fill="#374151">serves the model</text>
+  <text x="716" y="303" font-size="13" fill="#374151">on a GPU or a CPU</text>
+
+  <!-- coding agent to Small Hours and back -->
+  <text x="315" y="216" font-size="12" fill="#4b5563" text-anchor="middle">every request,</text>
+  <text x="315" y="230" font-size="12" fill="#4b5563" text-anchor="middle">full history</text>
+  <line x1="261" y1="240" x2="368" y2="240" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <line x1="368" y1="280" x2="262" y2="280" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <text x="315" y="300" font-size="12" fill="#4b5563" text-anchor="middle">responses</text>
+
+  <!-- Small Hours to the model server and back -->
+  <text x="645" y="216" font-size="12" fill="#4b5563" text-anchor="middle">only what fits</text>
+  <text x="645" y="230" font-size="12" fill="#4b5563" text-anchor="middle">under the limit</text>
+  <line x1="591" y1="240" x2="698" y2="240" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <line x1="698" y1="280" x2="592" y2="280" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <text x="645" y="300" font-size="12" fill="#4b5563" text-anchor="middle">responses</text>
+
+  <!-- workspace -->
+  <line x1="150" y1="324" x2="150" y2="364" stroke="#374151" stroke-width="1.6" marker-start="url(#head)" marker-end="url(#head)"/>
+  <text x="161" y="348" font-size="12" fill="#4b5563">reads, edits, runs commands</text>
+  <rect x="40" y="366" width="220" height="72" rx="10" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.5"/>
+  <text x="56" y="392" font-size="15" font-weight="700" fill="#111827">Workspace</text>
+  <text x="56" y="413" font-size="13" fill="#374151">the job's files, for example</text>
+  <text x="56" y="430" font-size="13" fill="#374151">a copy of a repository</text>
+
+  <!-- record -->
+  <line x1="480" y1="324" x2="480" y2="364" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+  <text x="491" y="348" font-size="12" fill="#4b5563">appends</text>
+  <rect x="370" y="366" width="220" height="72" rx="10" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="386" y="392" font-size="15" font-weight="700" fill="#1e3a8a">Record (JSON Lines)</text>
+  <text x="386" y="413" font-size="13" fill="#1e3a8a">every clear, with its notes;</text>
+  <text x="386" y="430" font-size="13" fill="#1e3a8a">readable by its owner only</text>
+
+  <!-- legend -->
+  <rect x="24" y="478" width="18" height="18" rx="4" fill="#1d4ed8"/>
+  <text x="50" y="492" font-size="13" fill="#111827">Small Hours: this project</text>
+  <rect x="24" y="506" width="18" height="18" rx="4" fill="#f3f4f6" stroke="#6b7280" stroke-width="1.2"/>
+  <text x="50" y="520" font-size="13" fill="#111827">Supplied and set up by the user, once (by hand or with a coding assistant)</text>
+  <rect x="560" y="478" width="18" height="18" rx="4" fill="#ecfdf5" stroke="#047857" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <text x="586" y="492" font-size="13" fill="#111827">Written by the user for each job</text>
+  <rect x="560" y="506" width="18" height="18" rx="4" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.2"/>
+  <text x="586" y="520" font-size="13" fill="#111827">Written by Small Hours at run time</text>
+
+  <!-- the alternative -->
+  <text x="24" y="562" font-size="12.5" fill="#374151"><tspan font-weight="700">Alternative:</tspan> the model server runs outside the environment, for example on another host, and the environment may</text>
+  <text x="24" y="581" font-size="12.5" fill="#374151">reach only that server, through a filter that admits chat completion requests alone. See USING-SMALL-HOURS.md, section 2.</text>
+</svg>

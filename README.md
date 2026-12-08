@@ -1,0 +1,301 @@
+# Small Hours
+
+*Hours-long coding-agent jobs on models with small context windows.*
+
+Locally served models typically run with context windows of tens of thousands of tokens; hosted
+frontier models offer hundreds of thousands. A coding agent fills a window of that size within
+minutes: it reads files, runs tests and reads their output. What happens next depends on the agent:
+it summarizes the older part of the conversation, drops it, or the model server rejects the request.
+
+Small Hours is a proxy between a coding agent and an OpenAI-compatible model server. When a
+conversation reaches a set token limit, Small Hours has the model write structured notes. From then
+on it forwards three things in place of the earlier history: the task (the session's first message,
+verbatim), the model's notes, and the next step. The agent is not aware of this. It keeps its full
+history and carries on, and the job continues across as many context windows as it needs.
+
+Small Hours is a single Python file that uses only the standard library, under the MIT license. It
+needs no plugin; the agent needs two configuration changes.
+
+## Architecture
+
+![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server and appends every clear to its record.](architecture.svg)
+
+| Component | Role | Provided by |
+|---|---|---|
+| **Small Hours** | Proxy between the coding agent and the model server (`small_hours.py`); writes the record | This project |
+| **Isolated environment** | A container or virtual machine that holds the workspace and has no network access | The user, set up once |
+| **Model server** | An OpenAI-compatible server with the model loaded, such as llama.cpp's `llama-server` or Ollama | The user, set up once |
+| **Coding agent** | Pi, OpenCode, or any agent that uses the Chat Completions API, with its endpoint set to Small Hours and its built-in compaction disabled | The user, set up once |
+| **Task prompt** | The session's first message: the whole job as ordered steps, each with a command that checks it | The user, for each job |
+
+The components that are set up once can be set up by hand or by a coding assistant following
+[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md).
+
+The diagram shows the recommended deployment: the model server runs inside the isolated environment,
+and nothing inside it has network access. When the model server has to run elsewhere, for example on
+a host whose GPU the environment cannot use, the environment may reach that server and nothing else,
+through a filter that admits chat completion requests only. Small Hours is such a filter where it is
+the environment's only route to the server: it forwards chat completions and a short list of
+read-only requests, and refuses the rest of the server's API.
+[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
+isolated environment, do not leave a job running unattended.
+
+## Requirements
+
+- **Python 3.9 or later.** Standard library only; nothing to install.
+- **An OpenAI-compatible model server.** Tested with llama.cpp's `llama-server` (started with
+  `--jinja`) and with Ollama 0.40.
+- **A coding agent** that can use a custom OpenAI-compatible endpoint and whose built-in compaction
+  can be turned off. Tested with Pi 1.6.0 and OpenCode 2.3.2.
+- **An isolated environment** for the agent: a container runtime such as Docker, or a virtual
+  machine. Recommended for every unattended job.
+
+### Platform support
+
+| Platform | Status |
+|---|---|
+| Linux | Tested on Ubuntu 24.04 with Python 3.12: the unit tests, and every run listed under [Tested configuration](#tested-configuration) |
+| Windows | Tested on Windows 10 with Python 3.9: the unit tests |
+| macOS | Not tested. The code has no platform-specific parts other than the record's default location, which on macOS is the same as on Linux |
+
+## Quick start
+
+On Windows, run Python as `py` or `python` where the commands below say `python3`.
+
+### Once
+
+1. **Set up the isolated environment:** a container or a virtual machine that holds the workspace and
+   nothing else, with no credentials and no network access. Install what the job needs before
+   closing it off. Run the model server inside it where possible; otherwise let the environment
+   reach the model server and nothing else. Small Hours removes the point at which a full context
+   window used to stop an agent, so an agent with shell access can run for hours without
+   supervision. See [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2.
+2. **Copy `small_hours.py` and `try_server.py`** to where Small Hours will run, as set out in
+   [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2. Nothing needs to be installed.
+3. **Run the self-test** against the model server:
+
+   ```sh
+   python3 try_server.py --upstream 127.0.0.1:8080 --model MODEL
+   ```
+
+   It takes a minute or two. It acts as an agent working through a synthetic job with a very low
+   limit, so that several clears occur, and reports four results, each yes or no: the server
+   reports token counts, the model writes its notes when asked, Small Hours keeps its position in
+   the history, and the job completes. Nothing the model writes is executed.
+4. **Configure the coding agent:** set its model server endpoint to the address Small Hours listens
+   on (by default `http://127.0.0.1:8098/v1`), and turn off its built-in compaction, which would
+   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md) gives the settings for Pi
+   and OpenCode.
+
+### For each job
+
+1. **Start Small Hours** with the model server's address:
+
+   ```sh
+   SMALL_HOURS_UPSTREAM=127.0.0.1:8080 python3 small_hours.py
+   ```
+
+   In PowerShell:
+
+   ```powershell
+   $env:SMALL_HOURS_UPSTREAM = "127.0.0.1:8080"; python small_hours.py
+   ```
+
+   llama.cpp reports its context window, and Small Hours sets its limit to three quarters of it.
+   Ollama (default port 11434) does not report it: set `SMALL_HOURS_LIMIT` to three quarters of the context
+   size that `ollama ps` shows under CONTEXT (for 32,768: `SMALL_HOURS_LIMIT=24576`). Small Hours does not
+   start without a limit.
+2. **Write the task prompt:** what the project is, the rules, the steps in order, and for each step a
+   command that reports whether it is done. After every clear this message is what the model
+   receives again, verbatim, so it is the part that decides the outcome.
+3. **Start the coding agent** with the task prompt. Inside an isolated environment it can run
+   unattended; outside one, supervise it.
+4. **Review the result** when the agent stops, and run the checks. The record holds every clear with
+   the notes the model wrote; Small Hours prints its path at startup (see
+   [Configuration](#configuration)). The notes quote what the model read, so handle the record with
+   the same care as the workspace.
+
+**llama.cpp and Ollama differ in one respect.** llama.cpp enforces the notes request: Small Hours
+requires a call of its `notes` tool, and the response can be nothing else. Ollama 0.40 accepts the
+request without enforcing it, so there the notes are requested but not guaranteed. When a response
+contains no notes, Small Hours asks again, up to `SMALL_HOURS_TRIES` times, and records each attempt.
+
+## Use cases
+
+- **Jobs that outgrow the context window.** The model fits the hardware, but a job of an hour or
+  more does not fit the model's context window.
+- **One-shot, unattended jobs.** Writing tests for a code base, porting a set of scripts, working
+  through a checklist: the whole job is stated in one message, and no one needs to intervene.
+- **Keeping an existing agent.** Small Hours speaks the OpenAI Chat Completions API on both sides,
+  so it works behind any agent that does. Tested with Pi and OpenCode.
+
+## How it works
+
+Small Hours sits between the coding agent and the model server, as the diagram shows.
+
+1. **It counts.** Every request passes through, and Small Hours reads the token count of each
+   response (prompt plus completion, as counted by the model server). Before forwarding a request,
+   it also estimates the request's tokens from its size in bytes, at the ratio of tokens to bytes
+   that the count gave for the previous request of the same session.
+2. **At the limit, it asks for notes.** When the estimate for the agent's request reaches the limit,
+   or the count of the previous response passed it, Small Hours first sends a request of its own:
+   the conversation so far, and an instruction that the model can answer only by calling a `notes`
+   tool with two fields: the notes (what is done, what was found, what remains) and the single next
+   step. The estimate matters when one step adds many tokens at once: it finds the limit before
+   that request goes out, while the window still has room for the notes, instead of one request
+   later.
+3. **It clears.** From then on the model server receives the task, the notes and the next step in
+   place of the earlier history, followed by the agent's new messages.
+4. **It repeats** each time the limit is reached.
+
+```
+what the model server receives
+
+before a clear                         after a clear
+┌────────────────────────────┐         ┌────────────────────────────┐
+│ the task                   │         │ the task, verbatim         │
+│ 200 messages of work       │  ────►  │ the model's notes          │
+│ ...                        │         │ the next step              │
+│ (the window is full)       │         │ (most of the window free)  │
+└────────────────────────────┘         └────────────────────────────┘
+```
+
+The agent is not informed. It keeps its full history and keeps sending it; Small Hours finds its
+position in every request.
+
+Four further functions:
+
+- **It makes room when a request does not fit.** One step can take the history past the context
+  window (several large tool results at once). The estimate usually finds the limit before such a
+  request goes out; when it comes out low, the model server rejects the agent's request as too
+  long. Small Hours does not pass that rejection on: it asks for the notes, clears, and sends the
+  request again. When the request for the notes does not fit either, it is sent again
+  smaller: first with every tool result cut to 2,000 characters, then with only the task and the last
+  three steps. If even that does not fit, Small Hours clears without new notes, and the message in
+  place of the history says that the latest work is in the files only. Other errors reach the agent
+  unchanged.
+- **It caps tool results.** A tool result longer than 12,000 characters (`SMALL_HOURS_RESULT_CHARS`) is
+  forwarded as its beginning and its end, with a line that states what was left out and how to
+  retrieve it. A single large file can no longer fill the window. The agent keeps the full result.
+- **It forwards only what it should.** Besides chat completions, only the requests that
+  `SMALL_HOURS_PASS` lists reach the model server: by default the model list and llama.cpp's
+  `/props` and `/health`. Anything else, such as a model server's endpoints for downloading or
+  deleting models, gets a 404 that names the setting.
+- **It keeps a record.** One JSON line per decision; each clear includes the notes the model wrote.
+
+## Tested configuration
+
+- **Model:** Qwen3.8-27B, 4-bit quantization, context window of 65,536 tokens, thinking limited to
+  2,048 tokens per response.
+- **Model server:** llama.cpp's `llama-server` with `--jinja`, on two GPUs with 24 GB of VRAM in
+  total (RTX 5080 and RTX 3060 Ti).
+- **Deployment:** Small Hours and the agent in a virtual machine (Ubuntu 24.04, Python 3.12) with no
+  network access except to the model server, through a filter that admits chat completion requests
+  only: the alternative deployment of [USING-SMALL-HOURS.md](USING-SMALL-HOURS.md), section 2.
+- **Agents:** Pi 1.6.0 and OpenCode 2.3.2, each with its built-in compaction off; a limit of 49,152
+  tokens.
+- **Job:** unit tests for a 17,000-line application that had none, as twelve steps in one task
+  prompt, unattended. It ran for 78 minutes with Pi and for 104 minutes with OpenCode, each time to
+  its end.
+
+By the end, each agent was sending more than a megabyte of history with every request, five to
+seven times what the context window holds; the model server never received more than the limit.
+
+This is one configuration, not a benchmark. With Ollama, only the self-test has been run.
+
+## Getting good results
+
+Small Hours behaves the same way on every run. Three things outside it decide the outcome:
+
+- **The task prompt contains the whole job:** what the project is, the rules, the steps in order,
+  and for each step a command that reports whether it is done. After every clear it is the only
+  instruction the model receives verbatim.
+- **The checks define "done".** The model stops when the check commands pass. A requirement that
+  no check tests is not enforced.
+- **The limit fits the context window**, and the agent's built-in compaction is off.
+
+[USING-SMALL-HOURS.md](USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
+OpenCode configuration, a task-prompt template to give to the assistant that writes the jobs, and
+how to read the record.
+
+## Limitations
+
+- **One-shot jobs, not chat.** Only the session's first message is carried across clears. A message
+  sent during the session reaches the model once and is not preserved after the next clear.
+- **Not a sandbox.** Small Hours changes what the model receives, not what the agent can do.
+  Isolation is the job of the deployment (see [Architecture](#architecture)).
+- **No authentication.** Small Hours listens on `127.0.0.1` by default. Any client that can reach
+  its port can use the model server through it.
+- **Only chat completions are managed.** Requests in other API formats (`/v1/responses`) get no
+  memory management. They, and every other request that is not a chat completion, are refused with
+  a 404 unless `SMALL_HOURS_PASS` lists them; a listed request reaches the model server unchanged, so
+  list only what the agent needs.
+- **State is held in memory.** Restarting Small Hours during a job loses every session's position and
+  notes. The agent's next request then carries its full history; when the model server rejects it as
+  too long, Small Hours clears with notes written from the task and the last three steps alone, and
+  the job continues with less to go on.
+- **The estimate is not a count.** It assumes that new text holds as many tokens per byte as the
+  session's text so far. Text that is denser in tokens, such as long runs of symbols or some
+  scripts and languages, makes it come out low; the count of the response then finds the limit one
+  request later. Pictures are left out of the estimate, because a model counts a picture by its
+  pixels, not its bytes; a picture's tokens enter it only through the next count. A session's first
+  request has no estimate.
+- **A response cut off at the end of the window.** Small Hours acts on a rejection. A request that
+  fits the window but leaves too little room for the response gets a response cut off where the
+  window ends, and that reaches the agent as it is. Whether the agent continues after it depends on
+  the agent.
+- **Sessions with identical histories.** Two concurrent sessions whose histories are identical,
+  tool call IDs included, cannot be told apart without the `X-Small-Hours-Session` header.
+- **Note quality depends on the model.** Small Hours guarantees that the notes are requested and,
+  with a server that enforces `"tool_choice": "required"` (such as llama.cpp), that they are written.
+  Their content, and the choice of next step, are the model's.
+- **No judgment of the work, no time limits.** Small Hours runs no checks and does not limit how
+  long a command or a session runs. The quality of the result depends on the model and on the checks
+  in the task prompt.
+
+## Configuration
+
+All settings are environment variables. Usually only `SMALL_HOURS_UPSTREAM` needs to be set, and
+`SMALL_HOURS_LIMIT` for a server that does not report its context window. `python3 small_hours.py
+--version` prints the version, and `--help` a short summary.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SMALL_HOURS_UPSTREAM` | `127.0.0.1:8099` | Model server address, `host:port`, plain HTTP |
+| `SMALL_HOURS_LIMIT` | Three quarters of the context window the server reports | Token count at which the context counts as full: the count of the previous response (prompt plus completion, as counted by the server), or the estimate for the request about to be forwarded. llama.cpp reports its window; for a server that does not, such as Ollama, it must be set |
+| `SMALL_HOURS_ADDR`, `SMALL_HOURS_PORT` | `127.0.0.1`, `8098` | Address and port Small Hours listens on |
+| `SMALL_HOURS_PASS` | `GET /v1/models, GET /models, GET /props, GET /health` | Requests other than chat completions that are forwarded unchanged, separated by commas: a path, with `GET` or `POST` before it (`GET` when none is given), compared without its query. `*` forwards every GET and POST request; an empty value, none. Anything not listed gets a 404 |
+| `SMALL_HOURS_RESULT_CHARS` | `12000` | Maximum characters of one tool result forwarded to the model; `0` disables the cap |
+| `SMALL_HOURS_LOG` | See below | Path of the record |
+| `SMALL_HOURS_SESSION_HEADER` | `X-Small-Hours-Session` | Request header that names a session; requests with different values never share a memory. Needed only when two sessions with the same first message run at the same time |
+| `SMALL_HOURS_TRIES` | `3` | Attempts to obtain the notes before forwarding without a clear. A request for the notes that does not fit the window does not count: it is sent again smaller |
+| `SMALL_HOURS_TIMEOUT` | `1800` | Seconds to wait for the model server |
+| `SMALL_HOURS_ALWAYS` | `0` | `1` clears at every request; for testing only |
+
+**Default record location:**
+
+- Linux and macOS: `$XDG_STATE_HOME/small-hours/small-hours.jsonl`, or
+  `~/.local/state/small-hours/small-hours.jsonl` when `XDG_STATE_HOME` is not set to an absolute
+  path. The folder is created with mode 0700, and a record file that Small Hours creates gets mode
+  0600.
+- Windows: `%LOCALAPPDATA%\small-hours\small-hours.jsonl`. The file inherits the permissions of
+  `%LOCALAPPDATA%`, which by default only the user account and the system's administrators can
+  read.
+
+If the record cannot be written, Small Hours exits at startup with a message that names `SMALL_HOURS_LOG`.
+
+## Files
+
+| File | Description |
+|---|---|
+| `small_hours.py` | The proxy |
+| `try_server.py` | Self-test: reports within a minute or two whether a model server and model work with Small Hours |
+| `USING-SMALL-HOURS.md` | Full guide: deployment, settings, writing task prompts, reading the record |
+| `architecture.svg` | The deployment diagram |
+| `tests/` | Unit tests against a stub model server; no model or GPU required (`python3 -I tests/test_small_hours.py`) |
+| `CHANGELOG.md` | Changes by version |
+| `LICENSE` | MIT license |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
