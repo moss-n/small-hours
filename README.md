@@ -22,7 +22,7 @@ needs no plugin; the agent needs two configuration changes.
 
 | Component | Role | Provided by |
 |---|---|---|
-| **Small Hours** | Proxy between the coding agent and the model server (`small_hours.py`); writes the record | This project |
+| **Small Hours** | Proxy between the coding agent and the model server (`small_hours.py`); writes the record and each session's state | This project |
 | **Isolated environment** | A container or virtual machine that holds the workspace and has no network access | The user, set up once |
 | **Model server** | An OpenAI-compatible server with the model loaded, such as llama.cpp's `llama-server` or Ollama | The user, set up once |
 | **Coding agent** | Pi, OpenCode, or any agent that uses the Chat Completions API, with its endpoint set to Small Hours and its built-in compaction disabled | The user, set up once |
@@ -134,9 +134,11 @@ contains no notes, Small Hours asks again, up to `SMALL_HOURS_TRIES` times, and 
 Small Hours sits between the coding agent and the model server, as the diagram shows.
 
 1. **It counts.** Every request passes through, and Small Hours reads the token count of each
-   response (prompt plus completion, as counted by the model server). Before forwarding a request,
-   it also estimates the request's tokens from its size in bytes, at the ratio of tokens to bytes
-   that the count gave for the previous request of the same session.
+   response (prompt plus completion, as counted by the model server). When an agent streams without
+   asking for the count, Small Hours asks for it and removes the chunk that carries only the count
+   before the stream reaches the agent. Before forwarding a request, it also estimates the
+   request's tokens from its size in bytes, at the ratio of tokens to bytes that the count gave for
+   the previous request of the same session.
 2. **At the limit, it asks for notes.** When the estimate for the agent's request reaches the limit,
    or the count of the previous response passed it, Small Hours first sends a request of its own:
    the conversation so far, and an instruction that the model can answer only by calling a `notes`
@@ -163,8 +165,16 @@ before a clear                         after a clear
 The agent is not informed. It keeps its full history and keeps sending it; Small Hours finds its
 position in every request.
 
-Four further functions:
+Six further functions:
 
+- **It survives a restart.** Small Hours keeps what it knows of each session (its position in the
+  history, the notes, the counts) in a file of the session's own as well as in memory, written
+  after every request and every clear, and reads the files back at startup. When Small Hours is
+  restarted in the middle of a job, the agent's next request continues where the job stood.
+- **It keeps a waiting agent's stream open.** While Small Hours asks the model for its notes, the
+  agent's request waits, for half a minute to several minutes. An agent that streams receives a
+  comment line of the event stream every 10 seconds (`SMALL_HOURS_KEEPALIVE`), which stream readers
+  skip, so a short read timeout on the agent's side does not end the request.
 - **It makes room when a request does not fit.** One step can take the history past the context
   window (several large tool results at once). The estimate usually finds the limit before such a
   request goes out; when it comes out low, the model server rejects the agent's request as too
@@ -230,10 +240,15 @@ how to read the record.
   memory management. They, and every other request that is not a chat completion, are refused with
   a 404 unless `SMALL_HOURS_PASS` lists them; a listed request reaches the model server unchanged, so
   list only what the agent needs.
-- **State is held in memory.** Restarting Small Hours during a job loses every session's position and
-  notes. The agent's next request then carries its full history; when the model server rejects it as
-  too long, Small Hours clears with notes written from the task and the last three steps alone, and
-  the job continues with less to go on.
+- **A restart without the state folder loses the position.** Small Hours restores each session from
+  the folder `SMALL_HOURS_STATE` names. With that set to `off`, or when the folder does not survive
+  the restart (a container recreated without a volume for it), the agent's next request carries its
+  full history; when the model server rejects it as too long, Small Hours clears with notes written
+  from the task and the last three steps alone, and the job continues with less to go on.
+- **Keep-alive needs streaming.** An agent that asks for whole responses rather than a stream
+  receives nothing while the notes are written, and a short timeout on its side can end the request.
+  For a streamed request, an error that occurs after the first keep-alive line reaches the agent as
+  an `error` event in the stream, since the HTTP status (200) has been sent by then.
 - **The estimate is not a count.** It assumes that new text holds as many tokens per byte as the
   session's text so far. Text that is denser in tokens, such as long runs of symbols or some
   scripts and languages, makes it come out low; the count of the response then finds the limit one
@@ -267,6 +282,8 @@ All settings are environment variables. Usually only `SMALL_HOURS_UPSTREAM` need
 | `SMALL_HOURS_PASS` | `GET /v1/models, GET /models, GET /props, GET /health` | Requests other than chat completions that are forwarded unchanged, separated by commas: a path, with `GET` or `POST` before it (`GET` when none is given), compared without its query. `*` forwards every GET and POST request; an empty value, none. Anything not listed gets a 404 |
 | `SMALL_HOURS_RESULT_CHARS` | `12000` | Maximum characters of one tool result forwarded to the model; `0` disables the cap |
 | `SMALL_HOURS_LOG` | See below | Path of the record |
+| `SMALL_HOURS_STATE` | `small-hours-sessions` beside the record | Folder that holds a file of each session's state: its position, the notes and the counts, with the session's first message and the notes verbatim. Read at startup, so that a restart continues every session. `off` keeps no state. Files unused for 30 days are deleted at startup |
+| `SMALL_HOURS_KEEPALIVE` | `10` | Seconds between keep-alive lines (event-stream comments) sent to a streaming agent while its request waits for the notes; `0` sends none |
 | `SMALL_HOURS_SESSION_HEADER` | `X-Small-Hours-Session` | Request header that names a session; requests with different values never share a memory. Needed only when two sessions with the same first message run at the same time |
 | `SMALL_HOURS_TRIES` | `3` | Attempts to obtain the notes before forwarding without a clear. A request for the notes that does not fit the window does not count: it is sent again smaller |
 | `SMALL_HOURS_TIMEOUT` | `1800` | Seconds to wait for the model server |
@@ -282,7 +299,13 @@ All settings are environment variables. Usually only `SMALL_HOURS_UPSTREAM` need
   `%LOCALAPPDATA%`, which by default only the user account and the system's administrators can
   read.
 
-If the record cannot be written, Small Hours exits at startup with a message that names `SMALL_HOURS_LOG`.
+**Default state location:** the folder `small-hours-sessions` in the folder of the record. Its files
+hold each session's first message and the notes verbatim. On Linux and macOS the folder is created
+with mode 0700, and each file gets mode 0600; on Windows they inherit the permissions of the folder
+they are in.
+
+If the record cannot be written, Small Hours exits at startup with a message that names `SMALL_HOURS_LOG`;
+if the state folder cannot be created or written, with one that names `SMALL_HOURS_STATE`.
 
 ## Files
 

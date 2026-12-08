@@ -29,7 +29,8 @@ window.
 
 The agent tool (Pi, OpenCode, anything that speaks the chat-completions protocol) is pointed at
 this server and takes it for the model server. Every request goes on to the real one and the
-answer comes back as it is. The proxy reads how many tokens each answer reports, and before a
+answer comes back as it is (but for the piece with the token count, where the tool did not ask for
+one). The proxy reads how many tokens each answer reports, and before a
 request goes on it reckons from the request's size how many tokens it holds. When that reckoning
 comes to the limit, or the count of the last answer passed it, the proxy first asks the model for
 its notes itself, before the request goes on (one tool on offer, a call of it required, thinking
@@ -38,9 +39,10 @@ message: the task as the session's first message gave it, the notes, and the nex
 name. The tool sees none of it. It goes on sending its whole history, and the proxy finds in
 every request the place up to which it has replaced it.
 
-It also cuts what a tool hands back, in a form that needs to know nothing of the tool. It keeps
-no notes file (the notes live in its memory and in its record), no list of what was read, and no
-guard against a session that goes round.
+It also cuts what a tool hands back, in a form that needs to know nothing of the tool. What it
+knows of each session (the place, the notes, the counts) it keeps in its memory and in a file of
+the session's own, so that a restart of the proxy loses nothing. It keeps no list of what was read,
+and no guard against a session that goes round.
 
 What code holds to here, every time:
   - a request counts as a full memory before it goes on where what it holds, reckoned in tokens
@@ -70,6 +72,20 @@ What code holds to here, every time:
     are asked for in the smaller forms above, the memory is cleared, with fresh notes or without
     them, and the request goes on again in its cleared form; what comes then goes to the tool as it
     comes. Any other refusal goes to the tool as the model server sent it;
+  - where a tool that asked for a streamed answer waits while the notes are written, it gets a
+    line every SMALL_HOURS_KEEPALIVE seconds that an event stream reads as a comment and passes
+    over; the head of the answer (200, an event stream) goes with the first, which comes only once
+    the tool has waited that long. A refusal after that goes to the tool as the stream's last
+    event, an error in the form that OpenAI's API and llama.cpp's server use mid-stream. A tool
+    that asked for an answer in one piece waits without such lines;
+  - where the tool streams and did not ask for the token count, the proxy asks for it, reads it,
+    and takes the piece that carries it and no answer out of the stream before it reaches the
+    tool; everything else goes on byte for byte;
+  - what the proxy knows of a session is written to a file of the session's own in
+    SMALL_HOURS_STATE after every request and every clear, whole or not at all, and read back at
+    the start, so that a restart finds every session's place and notes again. A file that has not
+    been used for 30 days is deleted at the start. A state file the proxy makes is readable by its
+    owner only (where the system has such rights);
   - no result of a tool goes on to the model longer than SMALL_HOURS_RESULT_CHARS characters: a
     longer one is cut, the same way at every request (so the model server reads nothing anew for
     it), to its beginning and its end, with a line in between that says how much was left out and
@@ -133,6 +149,14 @@ Settings, from the environment:
   SMALL_HOURS_RESULT_CHARS (12000)
       the most characters of one result of a tool that go on to the model (0: no cap). 12,000
       characters are about 3,500 tokens
+  SMALL_HOURS_STATE
+      the folder that holds a file of each session's state: its place, the notes, the counts, and
+      with them the session's first message and the notes word for word. Not set: the folder
+      small-hours-sessions beside the record. off: no state is kept, and a restart of the proxy
+      loses every session's place and notes
+  SMALL_HOURS_KEEPALIVE (10)
+      seconds between the lines that keep a waiting tool's streamed answer alive while the notes
+      are written (0: none)
   SMALL_HOURS_TIMEOUT (1800)
       seconds to wait for the model server
   SMALL_HOURS_ALWAYS (0)
@@ -150,7 +174,7 @@ import sys
 import threading
 import time
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 ADDR = os.environ.get("SMALL_HOURS_ADDR", "127.0.0.1")
 PORT = int(os.environ.get("SMALL_HOURS_PORT", "8098"))
@@ -179,6 +203,18 @@ TRIES = max(1, int(os.environ.get("SMALL_HOURS_TRIES", "3")))
 TIMEOUT = int(os.environ.get("SMALL_HOURS_TIMEOUT", "1800"))
 ALWAYS = os.environ.get("SMALL_HOURS_ALWAYS", "0") == "1"
 RESULT_CHARS = max(0, int(os.environ.get("SMALL_HOURS_RESULT_CHARS", "12000")))
+KEEPALIVE = max(0.0, float(os.environ.get("SMALL_HOURS_KEEPALIVE", "10")))
+
+
+def default_state():
+    """Where each session's state is kept when SMALL_HOURS_STATE is not set: a folder beside the record."""
+    return os.path.join(os.path.dirname(os.path.abspath(LOG)), "small-hours-sessions")
+
+
+_state = os.environ.get("SMALL_HOURS_STATE", "").strip()
+STATE = None if _state.lower() == "off" else (_state or default_state())    # None: no state is kept
+STATE_FORMAT = 1                        # the shape of a state file; a file of another shape is not read
+STATE_DAYS = 30                         # a session not used for this many days is deleted at the start
 
 # The requests other than chat completions that go on to the model server. Nothing else of a model
 # server's API is reached through the proxy: Ollama's, for one, downloads, uploads and deletes models
@@ -454,8 +490,9 @@ class Conversation:
     """What the proxy knows of one session of a tool: found again by the text of its first message
     and by the history it sent last (conversation_for)."""
 
-    def __init__(self, key, task):
+    def __init__(self, key, task, table_key=None):
         self.key = key
+        self.table_key = table_key or key   # the name of its first message (and header) it is listed under in the table
         self.task = task            # the text of the session's first message, word for word
         self.seen = []              # the history of the last request that came to it, by bone
         self.used = 0               # when that was (clock)
@@ -516,13 +553,137 @@ def conversation_for(rest, tag=""):
                 best, rank = conv, (whole, p)
         if best is None:
             made[key] = made.get(key, 0) + 1
-            best = Conversation(key if made[key] == 1 else "%s-%d" % (key, made[key]), task)
+            best = Conversation(key if made[key] == 1 else "%s-%d" % (key, made[key]), task, key)
             same.append(best)
         clock[0] += 1
         best.seen, best.used = now, clock[0]
         if len(same) > KEEP_SAME:
-            same.remove(min(same, key=lambda c: c.used))      # never this one: it was used last
+            gone = min(same, key=lambda c: c.used)          # never this one: it was used last
+            same.remove(gone)
+            drop_state(gone)
         return best
+
+
+# ---- each session's state, in a file of its own ---------------------------------------------------
+# What the proxy knows of a session (its place in the tool's history, the notes, the counts) lives in
+# its memory, and a restart would lose it: the tool's next request would come with its whole history and
+# no place to find in it. So it is also written to a file per session in SMALL_HOURS_STATE, after every
+# request and every clear, and read back at the start. The files hold the session's first message and
+# the notes word for word, as the record holds the notes.
+STATE_FIELDS = ("task", "seen", "used", "ids", "bones", "handoff", "notes", "next", "noted", "tokens", "rate_bytes",
+                "rate_tokens", "base", "alone", "full", "clears", "requests")
+STATE_NAME = re.compile(r"[0-9a-f]{16}(?:-[0-9]+)?")
+
+
+def state_path(key):
+    return os.path.join(STATE, key + ".json")
+
+
+def save(conv):
+    """Writes a conversation's state to its file, whole, in the place of the one before: the new file is
+    written under another name and then takes the old one's, so that a file is never found half written.
+    A file the proxy makes is readable by its owner only (where the system has such rights)."""
+    if STATE is None:
+        return
+    obj = {"format": STATE_FORMAT, "version": __version__, "key": conv.key, "table_key": conv.table_key,
+           "made": made.get(conv.table_key, 1), "capped": sorted(conv.capped)}
+    obj.update((name, getattr(conv, name)) for name in STATE_FIELDS)
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    path = state_path(conv.key)
+    part = "%s.%d.part" % (path, os.getpid())
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            while data:
+                data = data[os.write(fd, data):]
+        finally:
+            os.close(fd)
+        os.replace(part, path)
+    except OSError as e:
+        log({"event": "state not saved", "conv": conv.key, "why": e.strerror or type(e).__name__})
+
+
+def drop_state(conv):
+    """Deletes a conversation's file: the table no longer keeps it."""
+    if STATE is None:
+        return
+    try:
+        os.remove(state_path(conv.key))
+    except OSError:
+        pass
+
+
+def state_from(obj, name):
+    """(a conversation out of the contents of a state file, how many conversations had been made under
+    its first message), or ValueError where they are not a state file of this shape."""
+    def all_text(field):
+        return isinstance(obj.get(field), list) and all(isinstance(x, str) for x in obj[field])
+
+    def number(field):
+        return isinstance(obj.get(field), int) and not isinstance(obj.get(field), bool) and obj[field] >= 0
+
+    if not isinstance(obj, dict) or obj.get("format") != STATE_FORMAT:
+        raise ValueError("not a state file of the shape this version writes")
+    handoff = obj.get("handoff")
+    if not (all(f in obj for f in STATE_FIELDS + ("key", "table_key", "made", "capped"))
+            and isinstance(obj.get("key"), str) and STATE_NAME.fullmatch(obj["key"]) and name == obj["key"] + ".json"
+            and (handoff is None or (isinstance(handoff, dict) and handoff.get("role") == "user" and isinstance(handoff.get("content"), str)))
+            and isinstance(obj.get("table_key"), str) and re.fullmatch(r"[0-9a-f]{16}", obj["table_key"])
+            and all(isinstance(obj.get(f), str) for f in ("task", "notes", "next"))
+            and all(all_text(f) for f in ("seen", "ids", "bones", "capped"))
+            and all(number(f) for f in ("used", "noted", "tokens", "rate_bytes", "rate_tokens", "clears", "requests", "made"))
+            and (obj.get("base") is None or number("base"))
+            and isinstance(obj.get("alone"), bool) and isinstance(obj.get("full"), bool)):
+        raise ValueError("a field is missing or of the wrong kind")
+    conv = Conversation(obj["key"], obj["task"], obj["table_key"])
+    for field in STATE_FIELDS:
+        setattr(conv, field, obj[field])
+    conv.capped = set(obj["capped"])
+    return conv, obj["made"]
+
+
+def load_state():
+    """Reads the sessions kept in SMALL_HOURS_STATE back into the table, at the start. A file that has
+    not been used for STATE_DAYS days is deleted, and so is a piece of one whose writing never ended (the
+    proxy was stopped while it wrote); a file that cannot be read is left where it is, and the record names
+    it. Of the sessions that began with the same first message, the KEEP_SAME used last are kept, as
+    while it runs. (sessions restored, files deleted)."""
+    restored, deleted, now = 0, 0, time.time()
+    for name in sorted(os.listdir(STATE)):
+        path = os.path.join(STATE, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            age = now - os.path.getmtime(path)
+            if name.endswith(".part"):
+                if age > 3600:
+                    os.remove(path)
+                    deleted += 1
+                continue
+            if not name.endswith(".json"):
+                continue
+            if age > STATE_DAYS * 86400:
+                os.remove(path)
+                deleted += 1
+                continue
+            with open(path, "rb") as f:
+                conv, made_before = state_from(json.loads(f.read().decode("utf-8")), name)
+        except (OSError, ValueError) as e:
+            log({"event": "state unreadable", "file": name, "why": str(e)[:200]})
+            continue
+        table.setdefault(conv.table_key, []).append(conv)
+        made[conv.table_key] = max(made.get(conv.table_key, 0), made_before)
+        clock[0] = max(clock[0], conv.used)
+        restored += 1
+    for same in table.values():
+        if len(same) > KEEP_SAME:
+            same.sort(key=lambda c: c.used)
+            for conv in same[:-KEEP_SAME]:
+                drop_state(conv)
+                restored -= 1
+                deleted += 1
+            del same[:-KEEP_SAME]
+    return restored, deleted
 
 
 def place(conv, rest):
@@ -689,6 +850,8 @@ class Answer:
         self.status = None
         self.kept = None            # a refusal kept back whole, not handed to the tool (Handler.call)
         self.kept_type = None
+        self.dropped = 0            # pieces with the count alone kept from the tool (UsageFilter)
+        self.error = None           # a refusal that went to the tool as the last event of a stream, in a few words
 
     def feed(self, chunk, stream):
         self.bytes += len(chunk)
@@ -746,6 +909,53 @@ class Answer:
         return u["prompt_tokens"] if isinstance(u.get("prompt_tokens"), int) else None
 
 
+class UsageFilter:
+    """A streamed answer on its way to a tool that did not ask for the token count: the proxy asked for it
+    (stream_options.include_usage) to read it. The piece that carries the count and no answer (no choices,
+    or an empty list of them) is taken out, with the empty line that ends it; nothing else is. A tool need
+    not expect a piece without an answer that it did not ask for, and one that reads the first answer of
+    every piece fails on it. Everything else goes on byte for byte, a whole line at a time."""
+
+    def __init__(self):
+        self.buf = b""
+        self.skip_end = False       # the empty line that ends a piece that was taken out goes too
+        self.dropped = 0
+
+    def feed(self, chunk):
+        """What of these bytes goes on to the tool now: every whole line that came, but the piece taken out."""
+        self.buf += chunk
+        if b"\n" not in self.buf:
+            return b""
+        lines = self.buf.split(b"\n")
+        self.buf = lines.pop()
+        return b"".join(self.line(l + b"\n") for l in lines)
+
+    def end(self):
+        """What is left at the end of the answer: a last line without its line end."""
+        rest, self.buf = self.buf, b""
+        return self.line(rest) if rest else b""
+
+    def line(self, line):
+        text = line.strip()
+        if self.skip_end:
+            self.skip_end = False
+            if not text:
+                return b""
+        if text.startswith(b"data:") and b'"usage"' in text and self.count_only(text[5:].strip()):
+            self.dropped += 1
+            self.skip_end = True
+            return b""
+        return line
+
+    @staticmethod
+    def count_only(payload):
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return False
+        return isinstance(obj, dict) and isinstance(obj.get("usage"), dict) and not obj.get("choices")
+
+
 def notes_from(answer):
     """(notes, next) out of an answer to the request for the notes, or None where it holds no call that will do."""
     for _, call in sorted(answer.calls.items()):
@@ -766,14 +976,91 @@ class Refuse(Exception):
         self.code, self.message = code, message
 
 
+# What keeps a waiting tool's streamed answer alive: a comment, in an event stream's terms, which a
+# reader of the stream passes over.
+KEEPALIVE_LINE = b": small-hours: the answer follows\n\n"
+
+
+class KeepAlive(threading.Thread):
+    """While a tool that asked for a streamed answer waits for it (the notes are written first, then its
+    request goes on): every SMALL_HOURS_KEEPALIVE seconds a line that a reader of an event stream passes
+    over, so that a tool with a short time limit does not give up. The head of the answer (200, an event
+    stream) goes with the first such line, and that one comes only once the tool has waited that long."""
+
+    def __init__(self, handler):
+        threading.Thread.__init__(self, daemon=True)
+        self.handler = handler
+        self.done = threading.Event()
+        self.lines = 0
+
+    def run(self):
+        h = self.handler
+        while not self.done.wait(KEEPALIVE):
+            try:
+                if not h.head_sent:
+                    h.send_response(200)
+                    h.send_header("Content-Type", "text/event-stream")
+                    h.send_header("Cache-Control", "no-cache")
+                    h.send_header("Connection", "close")
+                    h.end_headers()
+                    h.close_connection = True
+                    h.head_sent = True
+                h.wfile.write(KEEPALIVE_LINE)
+                h.wfile.flush()
+                self.lines += 1
+            except (OSError, ValueError):
+                return              # the tool is gone; its request is still served, and the notes are kept
+
+    def stop(self):
+        """Ends the lines; when this returns, none is being written."""
+        self.done.set()
+        self.join()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "small-hours/" + __version__
+    keepalive = None        # this request's keep-alive lines, once they were started (KeepAlive)
+    head_sent = False       # the head of a streamed answer went to the tool before the model server's answer came
 
     def log_message(self, fmt, *args):
         pass
 
+    def wait_aloud(self, stream):
+        """Starts the keep-alive lines, where the tool asked for a streamed answer and they are not switched off."""
+        if stream and KEEPALIVE > 0 and self.keepalive is None:
+            self.keepalive = KeepAlive(self)
+            self.keepalive.start()
+
+    def quiet(self):
+        """Ends the keep-alive lines, before anything else is written to the tool."""
+        if self.keepalive is not None:
+            self.keepalive.stop()
+
+    def send_event_error(self, status, body):
+        """A refusal, where the head of a streamed answer went to the tool already: as the stream's last
+        event, an error in the form that OpenAI's API and llama.cpp's server use in the middle of a stream
+        (the model server's own error where its answer holds one, with the status as its code)."""
+        err = None
+        try:
+            obj = json.loads((body or b"").decode("utf-8", "replace"))
+            err = obj.get("error") if isinstance(obj, dict) else None
+        except ValueError:
+            pass
+        err = dict(err) if isinstance(err, dict) else {"message": error_text(body) or "HTTP %d" % status}
+        err.setdefault("code", status)
+        try:
+            self.wfile.write(b"data: " + json.dumps({"error": err}).encode() + b"\n\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+
     def send_json(self, code, obj):
+        self.quiet()
+        if self.head_sent:
+            self.send_event_error(code, json.dumps(obj).encode())
+            return
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -808,10 +1095,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out["Authorization"] = self.headers["Authorization"]      # the tool's own key for its model server
         return out
 
-    def call(self, data, stream, relay, hold=False):
+    def call(self, data, stream, relay, hold=False, drop_usage=False):
         """Sends one request to the model server and reads the answer; with relay, hands it to the tool as
         it comes. A refusal (any status but 200) is kept back whole in answer.kept instead where the
-        answer is not relayed, or where hold says so: then the caller decides what becomes of it."""
+        answer is not relayed, or where hold says so: then the caller decides what becomes of it. With
+        drop_usage, the piece of a streamed answer that carries the count alone does not reach the tool
+        (UsageFilter). Where the head of the answer went to the tool already (KeepAlive), the model
+        server's answer follows it, and a refusal goes as the stream's last event."""
         answer = Answer()
         conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=TIMEOUT)
         try:
@@ -823,28 +1113,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 answer.kept_type = resp.getheader("Content-Type") or "application/json"
                 answer.bytes = len(answer.kept)
                 return answer
+            usage = UsageFilter() if relay and drop_usage and stream and resp.status == 200 else None
             if relay:
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.close_connection = True
+                self.quiet()
+                if not self.head_sent:
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                elif resp.status != 200:
+                    body = resp.read(KEPT_MOST)
+                    answer.bytes, answer.error = len(body), error_text(body)
+                    self.send_event_error(resp.status, body)
+                    return answer
             while True:
                 chunk = resp.read1(65536)
                 if not chunk:
                     break
                 if relay:
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                    out = usage.feed(chunk) if usage else chunk
+                    if out:
+                        self.wfile.write(out)
+                        self.wfile.flush()
                 answer.feed(chunk, stream)
+            if usage:
+                out = usage.end()
+                if out:
+                    self.wfile.write(out)
+                    self.wfile.flush()
+                answer.dropped = usage.dropped
             answer.end(stream)
             return answer
         finally:
             conn.close()
 
     def send_kept(self, answer):
-        """Hands the tool a refusal that was kept back, as the model server sent it."""
+        """Hands the tool a refusal that was kept back, as the model server sent it; as the stream's last
+        event where the head of a streamed answer went to the tool already."""
+        self.quiet()
+        if self.head_sent:
+            answer.error = error_text(answer.kept)
+            self.send_event_error(answer.status, answer.kept)
+            return
         self.send_response(answer.status)
         self.send_header("Content-Type", answer.kept_type or "application/json")
         self.send_header("Content-Length", str(len(answer.kept)))
@@ -895,6 +1207,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.not_passed_on("GET")
 
     def do_POST(self):
+        self.keepalive, self.head_sent = None, False
         try:
             raw = self.read_body()
         except Refuse as e:
@@ -927,6 +1240,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.send_json(502, {"error": {"message": "Small Hours: the model server did not answer (%s)" % type(e).__name__}})
                 except OSError:
                     pass
+            finally:
+                self.quiet()
+                save(conv)
 
     def ask_notes(self, conv, req, system, view, level=0):
         """Asks the model for its notes: the conversation as it stands (notes_view), one more message, the
@@ -1002,6 +1318,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                  "handoff_chars": len(conv.handoff["content"]), "fresh_notes": bool(got)}
         entry.update({"notes": conv.notes} if got else {"why": why, "notes_from_clear": conv.noted or None})
         log(entry)
+        save(conv)              # the notes are kept at once, whatever becomes of the tool's request
         return [conv.handoff]
 
     def serve(self, conv, req, raw, system, rest):
@@ -1045,13 +1362,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record["estimate"] = guess
         if conv.full or (not conv.alone and guess is not None and guess >= LIMIT):
             record["full_by"] = "count" if conv.full else "estimate"
+            self.wait_aloud(stream)
             got, room = self.ask_notes(conv, req, system, whole)
             if got or room:
                 view = self.clear(conv, rest, got, "the request for the notes does not fit into the window, not even in its smallest form")
                 data = body(view)
             record["cleared"] = bool(got or room)
         # A refusal is kept back while a clear can still help: where there is more than one message to stand for.
-        answer = self.call(data, stream, relay=True, hold=not conv.alone and len(view) > 1)
+        answer = self.call(data, stream, relay=True, hold=not conv.alone and len(view) > 1, drop_usage=add_usage)
         if answer.kept is not None:
             room = no_room(answer.status, answer.kept)
             record["refused"] = {"status": answer.status, "room": room, "bytes_sent": len(data), "error": error_text(answer.kept)}
@@ -1060,12 +1378,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 # It does not fit into the window: one step took the history past it, or no notes came at a full
                 # memory. The request for the notes starts one form smaller (this request did not fit as it was).
+                self.wait_aloud(stream)
                 got, room = self.ask_notes(conv, req, system, whole, 1)
                 view = self.clear(conv, rest, got, "the tool's request does not fit into the window, and " + (
                     "the request for the notes does not fit, not even in its smallest form" if room else "the model did not hand over its notes"))
                 record["cleared"] = True
                 data = body(view)
-                answer = self.call(data, stream, relay=True)
+                answer = self.call(data, stream, relay=True, drop_usage=add_usage)
+        if answer.dropped:
+            record["usage_dropped"] = answer.dropped
+        if self.keepalive is not None and self.keepalive.lines:
+            record["keepalive"] = self.keepalive.lines
+        if answer.error is not None:
+            record["error_in_stream"] = answer.error
         tokens = answer.tokens()
         if tokens is not None:
             conv.tokens = tokens
@@ -1125,9 +1450,9 @@ if __name__ == "__main__":
         description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server that keeps one "
                     "agent job going past the model's context window." % __version__,
         epilog="Settings are environment variables: SMALL_HOURS_UPSTREAM (the model server, host:port), SMALL_HOURS_LIMIT, "
-               "SMALL_HOURS_ADDR, SMALL_HOURS_PORT, SMALL_HOURS_PASS, SMALL_HOURS_LOG, SMALL_HOURS_SESSION_HEADER, "
-               "SMALL_HOURS_TRIES, SMALL_HOURS_RESULT_CHARS, SMALL_HOURS_TIMEOUT, SMALL_HOURS_ALWAYS. The head of this file "
-               "and the README say what each does.")
+               "SMALL_HOURS_ADDR, SMALL_HOURS_PORT, SMALL_HOURS_PASS, SMALL_HOURS_LOG, SMALL_HOURS_STATE, SMALL_HOURS_SESSION_HEADER, "
+               "SMALL_HOURS_TRIES, SMALL_HOURS_RESULT_CHARS, SMALL_HOURS_KEEPALIVE, SMALL_HOURS_TIMEOUT, SMALL_HOURS_ALWAYS. The head "
+               "of this file and the README say what each does.")
     parser.add_argument("--version", action="version", version="small-hours " + __version__)
     parser.parse_args()
     if PASS_ERROR is not None:
@@ -1149,13 +1474,27 @@ if __name__ == "__main__":
             os.makedirs(os.path.dirname(LOG), mode=0o700, exist_ok=True)     # the folder is the user's alone
         log({"event": "start", "version": __version__, "addr": ADDR, "port": PORT, "upstream": "%s:%d" % (UP_HOST, UP_PORT), "limit": LIMIT,
              "limit_from": limit_from, "tries": TRIES, "always": ALWAYS, "result_chars": RESULT_CHARS, "session_header": SESSION_HEADER,
-             "pass": pass_shown(PASS)})
+             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE})
     except OSError as e:
         print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
         sys.exit(2)
+    kept = "sessions not kept (SMALL_HOURS_STATE is off)"
+    if STATE is not None:
+        try:
+            os.makedirs(STATE, mode=0o700, exist_ok=True)         # the folder is the user's alone
+            probe = os.path.join(STATE, "probe.%d.part" % os.getpid())
+            os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+            os.remove(probe)
+            restored, deleted = load_state()
+        except OSError as e:
+            print("Small Hours: the sessions' state cannot be kept in %s (%s). Set SMALL_HOURS_STATE to a folder it can write, "
+                  "or to off." % (STATE, e.strerror or e), file=sys.stderr)
+            sys.exit(2)
+        log({"event": "state", "folder": STATE, "restored": restored, "deleted": deleted})
+        kept = "sessions kept in %s (%d restored)" % (STATE, restored)
     print("Small Hours %s on %s:%d, model server %s:%d, full from %d tokens (%s), a tool's result cut to %d characters, "
-          "passed on besides chat completions: %s, record %s"
-          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG), flush=True)
+          "passed on besides chat completions: %s, record %s, %s"
+          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept), flush=True)
     try:
         Server((ADDR, PORT), Handler).serve_forever()
     except KeyboardInterrupt:

@@ -3,6 +3,27 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.2.0 (2026-12-08)
+
+- **Sessions survive a restart.** Small Hours now also keeps what it knows of each session (its
+  position in the agent's history, the notes, the token counts) in a file of the session's own,
+  written after every request and every clear and read back at startup. Restarting Small Hours in
+  the middle of a job no longer loses the position and the notes: the agent's next request goes on
+  as if nothing had happened. The folder is set by `SMALL_HOURS_STATE`; by default it is
+  `small-hours-sessions` beside the record, and `off` keeps no state. The files hold the session's
+  first message and the notes verbatim, are readable by their owner only (on Linux and macOS), and
+  are deleted at startup after 30 days without use.
+- **Keep-alive while the notes are written.** An agent that streams no longer waits in silence while
+  Small Hours asks the model for its notes, which can take minutes. Every `SMALL_HOURS_KEEPALIVE`
+  seconds (10 by default) it receives a comment line of the event stream, which stream readers skip,
+  so a client with a short read timeout does not give up. After such a line, an error reaches the
+  agent as an `error` event in the stream instead of an HTTP status. `0` turns this off.
+- **No extra usage chunk.** When an agent streams without asking for token usage, Small Hours still
+  asks the model server for it in order to read it. The final chunk that carries only the usage (an
+  empty `choices` list) is now removed before it reaches the agent, so a client that reads
+  `choices[0]` of every chunk no longer fails on it.
+- The texts the model receives are unchanged.
+
 ## 0.1.0 (2026-12-08)
 
 First public release.

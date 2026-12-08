@@ -28,6 +28,8 @@ PROXY_DIR = os.path.dirname(HERE)
 STAND_IN = os.path.join(HERE, "canned-model.py")
 sys.path.insert(0, PROXY_DIR)
 os.environ.pop("SMALL_HOURS_PASS", None)        # the module's own list is the default one
+os.environ.pop("SMALL_HOURS_STATE", None)       # each proxy keeps its state beside its own record, in a folder of its test
+os.environ.pop("SMALL_HOURS_KEEPALIVE", None)
 os.environ["SMALL_HOURS_LOG"] = os.path.join(tempfile.mkdtemp(prefix="small-hours-unit-"), "record.jsonl")
 import small_hours as mp
 
@@ -278,6 +280,24 @@ c = mp.Answer()
 c.take({"choices": [{"message": {"tool_calls": [{"function": {"name": "notes", "arguments": "{\"notes\": \"  \", \"next\": \"x\"}"}}]}}]})
 check("empty notes are no notes", mp.notes_from(c) is None)
 
+# ---- the piece with the count alone, kept from a tool that did not ask for it ----------------------------
+answer_piece = b'data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],"usage":null}\n\n'
+end_piece = b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1}}\n\n'
+count_piece = b'data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1}}\n\n'
+stream_in = answer_piece + end_piece + count_piece + b"data: [DONE]\n\n"
+for name, ends in (("\\n", stream_in), ("\\r\\n", stream_in.replace(b"\n", b"\r\n"))):
+    f = mp.UsageFilter()
+    out = b"".join(f.feed(ends[i:i + 7]) for i in range(0, len(ends), 7)) + f.end()
+    wanted = (answer_piece + end_piece + b"data: [DONE]\n\n") if name == "\\n" else (answer_piece + end_piece + b"data: [DONE]\n\n").replace(b"\n", b"\r\n")
+    check("the filter, in pieces of 7 bytes, lines ending in %s: the piece with the count and no answer goes, with its empty line; a piece that holds an answer stays, whatever its count; the rest byte for byte" % name,
+          out == wanted and f.dropped == 1, out)
+f = mp.UsageFilter()
+odd = b'data: {"usage":{"prompt_tokens":3}}\n\ndata: not json, "usage"\n\n: a comment\n\nevent: ping\ndata: {"choices":[],"usage":null}\n\n'
+check("... a piece with a count and no choices at all goes too; a line that is no JSON, a comment, another event and a piece whose count is empty stay",
+      f.feed(odd) + f.end() == odd[odd.index(b"data: not json"):] and f.dropped == 1, f.dropped)
+f = mp.UsageFilter()
+check("... and a last line without its line end is handed on at the end", f.feed(b"data: [DO") == b"" and f.feed(b"NE]") == b"" and f.end() == b"data: [DONE]")
+
 
 # ---- the cap on what a tool hands back, as a function ----------------------------------------------------
 long_text = "\n".join("line %d %s" % (i, "y" * 40) for i in range(1, 2001))
@@ -371,13 +391,20 @@ def empty_old(messages, keep=15000, least=1400):
             m["content"] = "[emptied]"
 
 
-def session(port, steps, first="Run the steps.", empties=False, big=0):
+def session(port, steps, first="Run the steps.", empties=False, big=0, usage=True, raws=None, messages=None, most=None):
     """A made-up tool: it keeps its whole history and sends all of it with every request. With `big`,
-    the command of that number hands back a very long output."""
-    messages = [{"role": "system", "content": "You are a tool's agent."}, user(first)]
+    the command of that number hands back a very long output. Without `usage` it does not ask for the
+    token count; `raws` gets every answer as it came; with `messages` it goes on from that history, and
+    with `most` it sends no more than that many requests."""
+    messages = messages or [{"role": "system", "content": "You are a tool's agent."}, user(first)]
     sizes, texts = [], []
-    for _ in range(steps + 5):
-        status, answer, data = post(port, {"model": "m", "messages": messages, "tools": [BASH], "stream": True, "stream_options": {"include_usage": True}})
+    for _ in range(most or steps + 5):
+        body = {"model": "m", "messages": messages, "tools": [BASH], "stream": True}
+        if usage:
+            body["stream_options"] = {"include_usage": True}
+        status, answer, data = post(port, body)
+        if raws is not None:
+            raws.append(data)
         sizes.append(len(json.dumps(messages)))
         if status != 200:
             return messages, sizes, ["HTTP %d" % status]
@@ -410,10 +437,12 @@ def run(steps, limit, **more):
                          env={**env, "SMALL_HOURS_PORT": str(proxy_port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % canned_port, "SMALL_HOURS_LIMIT": str(limit),
                               "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl"), **{k: v for k, v in more.items() if k.startswith("SMALL_HOURS_")}},
                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+    raws = []
     try:
         if not (wait_for(canned_port) and wait_for(proxy_port)):
             return None
-        messages, sizes, texts = session(proxy_port, steps, empties=bool(more.get("empties")), big=int(more.get("big") or 0))
+        messages, sizes, texts = session(proxy_port, steps, empties=bool(more.get("empties")), big=int(more.get("big") or 0),
+                                         usage=more.get("usage", True), raws=raws)
         again = session(proxy_port, 1) if more.get("again") else None
     finally:
         for p in procs:
@@ -422,7 +451,22 @@ def run(steps, limit, **more):
             p.wait(timeout=10)
     record = [json.loads(l) for l in io.open(os.path.join(work, "proxy.jsonl"), encoding="utf-8") if l.strip()]
     arrived = [json.loads(l)["body"] for l in io.open(os.path.join(work, "canned.jsonl"), encoding="utf-8") if l.strip()]
-    return {"messages": messages, "sizes": sizes, "texts": texts, "record": record, "arrived": arrived, "again": again}
+    return {"messages": messages, "sizes": sizes, "texts": texts, "record": record, "arrived": arrived, "again": again, "raws": raws}
+
+
+def pieces(raw):
+    """The pieces of a streamed answer: every data line's JSON, the end mark left out."""
+    out = []
+    for line in raw.split(b"\n"):
+        line = line.strip()
+        if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+            out.append(json.loads(line[5:]))
+    return out
+
+
+def count_alone(raw):
+    """How many pieces of a streamed answer carry the token count and no answer."""
+    return sum(1 for p in pieces(raw) if isinstance(p.get("usage"), dict) and not p.get("choices"))
 
 
 got = run(30, 3000)
@@ -460,6 +504,23 @@ else:
     check("... and every clear was found by that reckoning, before the request that would have passed the limit went on",
           len(clears) >= 3 and [r.get("full_by") for r in served if r.get("full_by")] == ["estimate"] * len(clears),
           [r.get("full_by") for r in served if r.get("full_by")])
+    check("a tool that asks for the token count gets the piece that carries it, in every answer, and nothing is taken out",
+          len(got["raws"]) == len(served) and all(count_alone(r) == 1 for r in got["raws"]) and not any("usage_dropped" in r for r in served),
+          [count_alone(r) for r in got["raws"]][:5])
+
+# A tool that streams and does not ask for the token count: the proxy asks for it, to read it, and the
+# piece that carries it alone (no answer in it) must not reach the tool, which never asked for such a piece.
+got = run(12, 3000, usage=False)
+if got is not None:
+    served = [r for r in got["record"] if r["event"] == "request"]
+    check("a tool that does not ask for the token count: no answer it gets has a piece with the count and no answer, every answer still has its end mark, and the job ends",
+          len(got["raws"]) == len(served) and not any(count_alone(r) for r in got["raws"])
+          and all(r.rstrip().endswith(b"data: [DONE]") for r in got["raws"]) and any("all 12 steps are done" in t for t in got["texts"]),
+          ([count_alone(r) for r in got["raws"]][:5], [r[-40:] for r in got["raws"]][:2]))
+    check("... and the proxy still read every count (none counted roughly from the size), and the record says it took that piece out of each answer",
+          all(r.get("usage_asked_for") and r.get("usage_dropped") == 1 and "counted" not in r and r["status"] == 200 for r in served)
+          and any(r["event"] == "clear" for r in got["record"]),
+          [(r.get("usage_asked_for"), r.get("usage_dropped"), r.get("counted")) for r in served][:4])
 
 got = run(12, 3000, CANNED_STRAY="2")
 if got is not None:
@@ -660,7 +721,8 @@ def windowed_size(messages, dense=False):
     return (len(text) + (3 * text.count("~") if dense else 0)) // 4 + PICTURE_TOKENS * pictures
 
 
-def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_chars=1500, notes_cost=300, stray=False, refuse=0, dense=False):
+def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_chars=1500, notes_cost=300, stray=False, refuse=0, dense=False,
+                   notes_delay=0, refuse_after_notes=0):
     """A model server with a window, in this process. A request's size is what windowed_size counts; one
     larger than the window is turned down as llama.cpp's server does it (400,
     exceed_context_size_error), and an answer that does not fit what is left is cut where the window
@@ -668,9 +730,11 @@ def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_ch
     gets a call of it, of notes_cost tokens; with stray, a call of bash instead. Any other request: a
     call of bash that prints step_chars characters, `steps` times, and at step burst_at `burst` such
     calls at once that print burst_chars each (with dense, characters that count a token each); then a
-    last word. With refuse, every request is turned down with that status, for no want of room. (the
-    server, what it was sent: one entry a request)."""
-    seen, state = [], {"steps": 0}
+    last word. With refuse, every request is turned down with that status, for no want of room. With
+    notes_delay, the notes come that many seconds late (a model that takes its time over them); with
+    refuse_after_notes, the first request after they came is turned down with that status, for no want
+    of room. (the server, what it was sent: one entry a request)."""
+    seen, state = [], {"steps": 0, "noted": False}
 
     class Model(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -709,7 +773,14 @@ def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_ch
             if size > window:
                 entry["status"] = 400
                 return self.reply(400, json.dumps(ROOM_REFUSAL).encode(), "application/json")
+            if refuse_after_notes and state["noted"] and not notes:
+                state["noted"] = False
+                entry["status"] = refuse_after_notes
+                return self.reply(refuse_after_notes, json.dumps({"error": {"code": refuse_after_notes, "message": "not allowed now"}}).encode(),
+                                  "application/json")
             if notes and not stray:
+                time.sleep(notes_delay)
+                state["noted"] = True
                 args = json.dumps({"notes": "# Notes of the windowed model\n- steps done: %d" % state["steps"], "next": "go on with the next step"})
                 if size + notes_cost > window:
                     entry["finish"] = "length"
@@ -745,21 +816,42 @@ def ran(command):
     return "~" * int(n) if word == "dense" else printed(int(n))
 
 
-def windowed_session(port, most=60, prior=0, picture_at=0):
+def post_timed(port, body):
+    """post, and how many seconds the head of the answer took to come: (status, answer, data, seconds)."""
+    raw = json.dumps(body).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    t0 = time.time()
+    conn.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+    resp = conn.getresponse()
+    head = time.time() - t0
+    data = resp.read()
+    conn.close()
+    answer = mp.Answer()
+    answer.feed(data, True)
+    answer.end(True)
+    return resp.status, answer, data, head
+
+
+def windowed_session(port, most=60, prior=0, picture_at=0, heads=None, raws=None):
     """A made-up tool that keeps its whole history and sends all of it with every request; it runs every
     call of an answer and hands back what each printed. With prior, its history holds that many steps
     already when it starts (as after a restart of the proxy); with picture_at, the results of that step
-    are followed by a message with a picture (PICTURE). (its messages, the status of every request, the
-    last thing it got: the model's last word, or the HTTP status that ended it)."""
+    are followed by a message with a picture (PICTURE). `heads` gets how long the head of every answer
+    took to come, `raws` every answer as it came. (its messages, the status of every request, the last
+    thing it got: the model's last word, or the HTTP status that ended it)."""
     messages = [{"role": "system", "content": "You are a tool's agent."}, user("Run the steps, then say so.")]
     for n in range(prior):
         call = {"id": "call_before_%d" % n, "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": "print 1500"})}}
         messages += [{"role": "assistant", "content": None, "tool_calls": [call]}, {"role": "tool", "tool_call_id": call["id"], "content": printed(1500)}]
     statuses, done = [], 0
     for _ in range(most):
-        status, answer, data = post(port, {"model": "m", "messages": messages, "tools": [BASH], "stream": True,
-                                           "stream_options": {"include_usage": True}})
+        status, answer, data, head = post_timed(port, {"model": "m", "messages": messages, "tools": [BASH], "stream": True,
+                                                       "stream_options": {"include_usage": True}})
         statuses.append(status)
+        if heads is not None:
+            heads.append(head)
+        if raws is not None:
+            raws.append(data)
         if status != 200:
             return messages, statuses, "HTTP %d: %s" % (status, data.decode("utf-8", "replace")[:200])
         if not answer.calls:
@@ -774,24 +866,25 @@ def windowed_session(port, most=60, prior=0, picture_at=0):
     return messages, statuses, "did not end"
 
 
-def run_windowed(limit, prior=0, picture_at=0, **model):
+def run_windowed(limit, prior=0, picture_at=0, proxy_env=None, **model):
     work = tempfile.mkdtemp(prefix="small-hours-window-")
     server, seen = windowed_model(**model)
     port = free_port()
     env = {**os.environ, "SMALL_HOURS_PORT": str(port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % server.server_address[1], "SMALL_HOURS_LIMIT": str(limit),
-           "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl")}
+           "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl"), **(proxy_env or {})}
     p = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    heads, raws = [], []
     try:
         if not wait_for(port):
             return None
-        messages, statuses, last = windowed_session(port, prior=prior, picture_at=picture_at)
+        messages, statuses, last = windowed_session(port, prior=prior, picture_at=picture_at, heads=heads, raws=raws)
     finally:
         p.terminate()
         p.wait(timeout=10)
         server.shutdown()
         server.server_close()
     record = [json.loads(l) for l in io.open(os.path.join(work, "proxy.jsonl"), encoding="utf-8") if l.strip()]
-    return {"messages": messages, "statuses": statuses, "last": last, "record": record, "seen": seen}
+    return {"messages": messages, "statuses": statuses, "last": last, "record": record, "seen": seen, "heads": heads, "raws": raws}
 
 
 def handed_over(entry):
@@ -898,14 +991,15 @@ if got is not None:
           bool(again) and "in the files alone" in handed_over(again[0]) and "YOUR NOTES (you wrote them just before the clear" not in handed_over(again[0]),
           handed_over(again[0])[:300] if again else None)
 
-# The proxy was restarted in the middle of a job: it meets a session whose whole history, longer than
-# the window, comes with its first request. No result is long enough for the first smaller form to cut
-# anything, so the request for the notes goes at once in the smallest.
+# The proxy meets a session it knows nothing of, whose whole history, longer than the window, comes with
+# its first request (a restart of the proxy with its state lost, or switched off). No result is long
+# enough for the first smaller form to cut anything, so the request for the notes goes at once in the
+# smallest.
 got = run_windowed(4500, prior=16, window=6000, steps=4)
 if got is not None:
     notes = [r for r in got["record"] if r["event"] == "notes"]
     clears = [r for r in got["record"] if r["event"] == "clear"]
-    check("a session the proxy meets first with a history past the window (after a restart of the proxy): refused once, then the notes in the smallest form (the first smaller form would cut nothing), a clear, and the job goes on to its end",
+    check("a session the proxy meets first with a history past the window (as after a restart without its state): refused once, then the notes in the smallest form (the first smaller form would cut nothing), a clear, and the job goes on to its end",
           [e["status"] for e in got["seen"] if not e["notes"]][:2] == [400, 200] and [(n["ok"], n.get("cut")) for n in notes] == [(True, 2)]
           and len(clears) == 1 and clears[0]["fresh_notes"] is True and set(got["statuses"]) == {200} and "all 4 steps are done" in got["last"],
           ([(e["size"], e["notes"], e["status"]) for e in got["seen"]][:5], [(n["ok"], n.get("cut")) for n in notes], got["last"][:160]))
@@ -917,6 +1011,106 @@ if got is not None:
           got["statuses"] == [401] and "no such model here" in got["last"]
           and not any(r["event"] in ("clear", "notes") for r in got["record"]),
           (got["statuses"], got["last"][:160], [r["event"] for r in got["record"]]))
+
+# ---- a restart of the proxy in the middle of a job --------------------------------------------------------
+# What the proxy knows of a session (its place in the tool's history, the notes) is kept in a file of the
+# session's own as well, so that a restart finds it again. Without it the tool's next request is a session
+# the proxy has never seen: its whole history goes on, and notes are written anew from what fits.
+def run_restart(state=None, plant=False):
+    """A job of the made-up tool through the proxy against the stand-in (thirty steps, a limit of 3,000),
+    broken off by a restart of the proxy after 14 requests and carried on through the new one. With
+    `state`, SMALL_HOURS_STATE; with `plant`, made-up files go into the state folder before the restart:
+    one that cannot be read, one unused for 31 days, and a piece of one whose writing never ended."""
+    work = tempfile.mkdtemp(prefix="small-hours-restart-")
+    record_path, canned_log = os.path.join(work, "proxy.jsonl"), os.path.join(work, "canned.jsonl")
+    folder = os.path.join(work, "small-hours-sessions")
+    canned_port = free_port()
+    env = {k: v for k, v in os.environ.items() if k != "SMALL_HOURS_STATE"}
+    env.update({"SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % canned_port, "SMALL_HOURS_LIMIT": "3000", "SMALL_HOURS_LOG": record_path})
+    if state is not None:
+        env["SMALL_HOURS_STATE"] = state
+    canned = subprocess.Popen([sys.executable, "-I", STAND_IN], env={**os.environ, "CANNED_PORT": str(canned_port), "CANNED_STEPS": "30",
+                              "CANNED_LOG": canned_log}, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    out, messages, texts = {}, None, []
+    try:
+        if not wait_for(canned_port):
+            return None
+        for n in (1, 2):
+            port = free_port()
+            proxy = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")], env={**env, "SMALL_HOURS_PORT": str(port)},
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            try:
+                if not wait_for(port):
+                    return None
+                messages, sizes, texts = session(port, 30, messages=messages, most=14 if n == 1 else None)
+            finally:
+                proxy.terminate()
+                proxy.wait(timeout=10)
+            if n == 2:
+                break
+            with io.open(record_path, encoding="utf-8") as f:
+                out["cut"] = len(f.readlines())
+            with io.open(canned_log, encoding="utf-8") as f:
+                out["arrived_before"] = len(f.readlines())
+            out["files"] = sorted(os.listdir(folder)) if os.path.isdir(folder) else None
+            if out["files"]:
+                out["modes"] = [os.stat(folder).st_mode & 0o777] + [os.stat(os.path.join(folder, f)).st_mode & 0o777 for f in out["files"]]
+            if plant and os.path.isdir(folder):
+                for name, text, days in (("0123456789abcdef.json", "this is no state file", 0), ("fedcba9876543210.json", "{}", 31),
+                                         ("0123456789abcdef.json.99999.part", "{", 2 / 24)):
+                    with io.open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    then = time.time() - days * 86400
+                    os.utime(os.path.join(folder, name), (then, then))
+    finally:
+        canned.terminate()
+        canned.wait(timeout=10)
+    record = [json.loads(l) for l in io.open(record_path, encoding="utf-8") if l.strip()]
+    arrived = [json.loads(l)["body"] for l in io.open(canned_log, encoding="utf-8") if l.strip()]
+    out.update({"texts": texts, "first": record[:out["cut"]], "second": record[out["cut"]:], "arrived_after": arrived[out["arrived_before"]:],
+                "files_after": sorted(os.listdir(folder)) if os.path.isdir(folder) else None})
+    return out
+
+
+got = run_restart(plant=True)
+if got is None:
+    check("the stand-in and both proxies came up", False)
+else:
+    before = [r for r in got["first"] if r["event"] == "request"]
+    after = [r for r in got["second"] if r["event"] == "request"]
+    kept = [r for r in got["second"] if r["event"] == "state"]
+    unreadable = [r for r in got["second"] if r["event"] == "state unreadable"]
+    check("the state of a session is kept in a file of its own, in a folder beside the record: one file for the one session",
+          bool(before) and got["files"] == [before[0]["conv"] + ".json"] and any(r["event"] == "clear" for r in got["first"]), (got["files"], before[:1]))
+    check("after a restart the proxy finds the session again (one restored); a file it cannot read is named in the record and left where it is; a file unused for 31 days and a piece whose writing never ended are deleted",
+          len(kept) == 1 and kept[0]["restored"] == 1 and kept[0]["deleted"] == 2 and [r["file"] for r in unreadable] == ["0123456789abcdef.json"]
+          and got["files_after"] == sorted(["0123456789abcdef.json", before[0]["conv"] + ".json"]), (kept, unreadable, got["files_after"]))
+    first_after = got["arrived_after"][0]["messages"] if got["arrived_after"] else []
+    check("the tool's first request after the restart finds its place in the same session: it goes on cleared, the model server gets the notes written before the restart, and the job ends",
+          bool(after) and after[0]["conv"] == before[-1]["conv"] and after[0]["place"] == "found" and after[0]["bytes_sent"] < after[0]["bytes_in"] // 2
+          and len(first_after) > 1 and "CLEARED on purpose" in mp.text_of(first_after[1]) and "# Notes of the stand-in" in mp.text_of(first_after[1])
+          and any("all 30 steps are done" in t for t in got["texts"]),
+          (after[:1], [mp.text_of(m)[:80] for m in first_after[:2]], got["texts"][:1]))
+    if os.name == "posix":
+        check("... the folder is readable by its owner only (0700), and so is the session's file (0600)", got.get("modes") == [0o700, 0o600], got.get("modes"))
+    else:
+        print("     (not a POSIX system: the check of the state file's rights is left out)")
+
+got = run_restart(state="off")
+if got is not None:
+    after = [r for r in got["second"] if r["event"] == "request"]
+    starts = [r for r in got["first"] + got["second"] if r["event"] == "start"]
+    check("with SMALL_HOURS_STATE=off nothing is kept beside the record, and after a restart the session is new to the proxy: its whole history goes on as it came",
+          got["files"] is None and got["files_after"] is None and [s.get("state") for s in starts] == ["off", "off"]
+          and bool(after) and after[0]["place"] == "nothing replaced yet" and after[0]["bytes_sent"] == after[0]["bytes_in"]
+          and any("all 30 steps are done" in t for t in got["texts"]), (got["files"], [s.get("state") for s in starts], after[:1]))
+
+nowhere_file = os.path.join(tempfile.mkdtemp(prefix="small-hours-nostate-"), "a file")
+with open(nowhere_file, "w") as f:
+    f.write("in the way")
+start, code, said, asked = start_of(0, 5000, more={"SMALL_HOURS_STATE": os.path.join(nowhere_file, "sessions")})
+check("a state folder that cannot be made stops the proxy at its start, with a line that names the setting and says it can be switched off",
+      code == 2 and "SMALL_HOURS_STATE" in said and "or to off" in said, (code, said[:300]))
 
 # ---- the size check before a request goes on --------------------------------------------------------------
 # The count of an answer shows a full memory only at the next request, one step later, and one step of a
@@ -952,6 +1146,49 @@ if got is not None:
           [(n["ok"], n.get("cut"), n.get("room")) for n in notes] == [(True, None, None)] and len(clears) == 1
           and all(e["status"] == 200 for e in got["seen"]) and set(got["statuses"]) == {200} and "all 14 steps are done" in got["last"],
           ([(n["try"], n["ok"], n.get("cut"), n.get("room")) for n in notes], [e["status"] for e in got["seen"]], got["last"][:160]))
+
+# ---- while the notes are written: keep-alive lines ------------------------------------------------------
+# The notes take the model a while (here 2 seconds; with a real model half a minute to minutes), and the
+# tool's request waits for them. A tool that streams hears from the proxy meanwhile: a line every interval
+# that a reader of an event stream passes over, so that a short time limit of the tool's does not end it.
+got = run_windowed(4500, window=6000, steps=14, burst_at=8, burst=2, burst_chars=3600, notes_delay=2.0, proxy_env={"SMALL_HOURS_KEEPALIVE": "0.5"})
+if got is not None:
+    served = [r for r in got["record"] if r["event"] == "request"]
+    at = [i for i, r in enumerate(served) if r.get("full_by")]
+    i = at[0] if len(at) == 1 else None
+    lines = got["raws"][i].count(mp.KEEPALIVE_LINE) if i is not None else 0
+    check("while the notes are written (2 seconds), a tool that streams gets the head of its answer after about one keep-alive interval (half a second), and a keep-alive line every interval",
+          i is not None and got["heads"][i] < 1.5 and lines >= 3 and got["raws"][i].startswith(mp.KEEPALIVE_LINE) and served[i].get("keepalive") == lines,
+          (at, [round(h, 2) for h in got["heads"]], lines, served[i].get("keepalive") if i is not None else None))
+    check("... its answer follows them whole (the call, its end, the count, the end mark), no request that waited for nothing has such a line, and the job ends",
+          i is not None and got["raws"][i].endswith(b"data: [DONE]\n\n") and len(pieces(got["raws"][i])) == 3
+          and all(mp.KEEPALIVE_LINE not in r for j, r in enumerate(got["raws"]) if j != i)
+          and set(got["statuses"]) == {200} and "all 14 steps are done" in got["last"],
+          (got["raws"][i][-120:] if i is not None else None, got["last"][:120]))
+
+got = run_windowed(4500, window=6000, steps=14, burst_at=8, burst=2, burst_chars=3600, notes_delay=2.0, proxy_env={"SMALL_HOURS_KEEPALIVE": "0"})
+if got is not None:
+    served = [r for r in got["record"] if r["event"] == "request"]
+    at = [i for i, r in enumerate(served) if r.get("full_by")]
+    check("with SMALL_HOURS_KEEPALIVE=0 the tool waits in silence while the notes are written: the head of its answer comes after them, and no such line ever",
+          len(at) == 1 and got["heads"][at[0]] >= 2.0 and not any(mp.KEEPALIVE_LINE in r for r in got["raws"]) and "keepalive" not in served[at[0]]
+          and "all 14 steps are done" in got["last"], (at, [round(h, 2) for h in got["heads"]]))
+
+# Once the head of the answer went out, a refusal can no longer be a status: it goes as the stream's last
+# event, an error in the form that OpenAI's API and llama.cpp's server use in the middle of a stream.
+got = run_windowed(4500, window=6000, steps=14, burst_at=8, burst=2, burst_chars=3600, notes_delay=1.5, refuse_after_notes=401,
+                   proxy_env={"SMALL_HOURS_KEEPALIVE": "0.5"})
+if got is not None:
+    served = [r for r in got["record"] if r["event"] == "request"]
+    last_raw = got["raws"][-1] if got["raws"] else b""
+    errors = [p["error"] for p in pieces(last_raw) if "error" in p]
+    check("a refusal after keep-alive lines (401, for no want of room) reaches the tool as the stream's last event: an error with the model server's message and the status as its code, and no end mark",
+          set(got["statuses"]) == {200} and last_raw.startswith(mp.KEEPALIVE_LINE) and len(errors) == 1 and errors[0].get("code") == 401
+          and errors[0].get("message") == "not allowed now" and b"[DONE]" not in last_raw,
+          (got["statuses"][-3:], last_raw[-200:]))
+    check("... the notes were kept and the memory cleared all the same, and the record names the error",
+          any(r["event"] == "clear" and r.get("fresh_notes") for r in got["record"]) and bool(served) and served[-1].get("error_in_stream") == "not allowed now"
+          and served[-1].get("status") == 401 and served[-1].get("keepalive", 0) >= 1, served[-1] if served else None)
 
 # A picture in the history: its bytes are no measure of its tokens (a model counts a picture by its pixels),
 # so the reckoning leaves it out. Counted by its bytes, this one would make every request after it look full.

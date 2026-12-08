@@ -150,6 +150,12 @@ def ask(port, body, key, timeout):
             chunk = json.loads(data)
         except ValueError:
             continue
+        if isinstance(chunk, dict) and chunk.get("error"):
+            # a refusal after the head of the answer went out (keep-alive lines): the stream's last event
+            err = chunk["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            conn.close()
+            return (code if isinstance(code, int) else 502), "in the stream: %s" % (err.get("message") if isinstance(err, dict) else err), [], end
         end["lines"] += 1
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
@@ -206,7 +212,8 @@ def main():
     record_path = args.keep or os.path.join(work, "record.jsonl")
     port = free_port()
     env = {**os.environ, "SMALL_HOURS_PORT": str(port), "SMALL_HOURS_ADDR": "127.0.0.1", "SMALL_HOURS_UPSTREAM": args.upstream,
-           "SMALL_HOURS_LIMIT": str(args.limit), "SMALL_HOURS_LOG": record_path, "SMALL_HOURS_ALWAYS": "0", "SMALL_HOURS_TIMEOUT": str(args.timeout)}
+           "SMALL_HOURS_LIMIT": str(args.limit), "SMALL_HOURS_LOG": record_path, "SMALL_HOURS_ALWAYS": "0", "SMALL_HOURS_TIMEOUT": str(args.timeout),
+           "SMALL_HOURS_STATE": "off"}      # a try of a few minutes needs no state, and none goes beside a record kept with --keep
     said_path = os.path.join(work, "proxy-output.txt")      # what the proxy itself printed: read when something went wrong
     said = open(said_path, "wb")
     proxy = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "small_hours.py")], env=env, stdout=said, stderr=subprocess.STDOUT)

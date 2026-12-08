@@ -19,7 +19,7 @@ only the first is the same every time:
 
 | | What | Done by | The same every time? |
 |---|---|---|---|
-| **The mechanism** | Counting the memory, reckoning a request's tokens from its size before it goes on, asking for the notes as a call of its own tool, holding the tool's request back while it asks, putting the task and the notes in the place of the old conversation, finding that place again in every request, capping what a tool hands back, making room when a request does not fit into the window, forwarding nothing but chat completions and the requests it is told to | the proxy (code) | yes |
+| **The mechanism** | Counting the memory, reckoning a request's tokens from its size before it goes on, asking for the notes as a call of its own tool, holding the tool's request back while it asks, putting the task and the notes in the place of the old conversation, finding that place again in every request, capping what a tool hands back, making room when a request does not fit into the window, keeping a waiting tool's stream open, keeping each session's state across a restart, forwarding nothing but chat completions and the requests it is told to | the proxy (code) | yes |
 | **The setup** | The isolated environment the agent runs in, the proxy between the tool and the model server, the limit, the tool's own tidying switched off, a limit on one thought | you, once per machine | yes, once it is set |
 | **The task** | The first message: the whole job, its steps, a command per step that proves the step | **your AI (or you), for every task** | no: it is judgment, and it decides whether the run goes well |
 | **The work** | The changes, the notes, the moment it thinks it is finished | the small model | no |
@@ -34,8 +34,10 @@ says whether it is a guarantee (code does it) or a hope (the model has to).
 
 - **It passes every chat request on and the answer back as it comes**, streamed or not, and reads
   from the answer how many tokens the model server counted (prompt and answer together). Where the
-  tool streams and did not ask for that count, the proxy asks for it. Where no count comes, it
-  counts roughly, a quarter of the bytes, and the record says so. *Guarantee.*
+  tool streams and did not ask for that count, the proxy asks for it, and takes the piece of the
+  stream that carries the count and no answer out before it reaches the tool: a tool that did not
+  ask for such a piece need not expect one. Where no count comes, it counts roughly, a quarter of
+  the bytes, and the record says so. *Guarantee.*
 - **The memory counts as full when that count reaches the limit** (`SMALL_HOURS_LIMIT`), **and before a
   request goes on, when its size says that it holds the limit.** The proxy reckons a request's
   tokens from its size in bytes, at the rate that the model server's count gave for the last request
@@ -65,6 +67,15 @@ says whether it is a guarantee (code does it) or a hope (the model has to).
   asks again at the next request. A request for the notes that does not fit into the window is no
   try (next point). *Guarantee. In testing, the first try was always enough, with llama.cpp and
   with Ollama.*
+- **A tool that streams hears from the proxy while it waits.** The notes take half a minute to
+  several minutes, and the tool's request waits for them. Where the tool asked for a streamed
+  answer, it gets a line every `SMALL_HOURS_KEEPALIVE` seconds (10) that a reader of an event stream
+  passes over (a comment, `: small-hours: ...`), so that a short time limit of the tool's does not
+  end the request. The head of the answer (status 200) goes with the first such line, and that one
+  comes only once the tool has waited that long. A refusal after it can no longer be a status: it
+  goes as the stream's last event, an error (`data: {"error": {...}}`) in the form that OpenAI's API
+  and llama.cpp's server use in the middle of a stream. *Guarantee for a streamed request. A
+  request for an answer in one piece waits in silence.*
 - **A request that does not fit into the window is made to fit.** One step can take the history
   past the window: several long results at once. Where the reckoning finds the memory full first,
   only the request for the notes can meet that; where it comes out low, or at a session's first
@@ -115,6 +126,11 @@ says whether it is a guarantee (code does it) or a hope (the model has to).
   that is needed (a narrower command, or a read of only those lines). The cut is the same at every
   request, so the model server reads nothing anew for it. The tool keeps the whole result.
   *Guarantee. That the model then asks for the part it needs is a hope: in testing it did.*
+- **What it knows of a session survives a restart.** The place, the notes and the counts are
+  written to a file of the session's own in `SMALL_HOURS_STATE` after every request and every clear,
+  whole or not at all, and read back when the proxy starts. After a restart in the middle of a job,
+  the tool's next request finds its place and goes on cleared, with the notes written before.
+  *Guarantee, where the folder survives the restart too.*
 - **A conversation that a clear cannot help is left alone.** If the session's first request fills
   the memory by itself, or a request is as full as the limit right after a clear, a clear frees
   too little and the next would follow at once. Such a conversation goes on as it would without
@@ -126,10 +142,11 @@ says whether it is a guarantee (code does it) or a hope (the model has to).
   names the setting, and the record gets a `not passed on` line. What is listed goes on untouched,
   and so does a request to the chat path that is not a chat request (the model server says what
   is wrong with it). *Guarantee.*
-- **It runs nothing and opens no file but its record.** It talks to one address, the model server.
-  The tool's own key for that server (`Authorization`) is passed on, and never written to the
-  record. A record file it makes is readable by its owner only (where the system has such rights),
-  and by default it lies in a folder of the user's own, outside any project (section 5). *Guarantee.*
+- **It runs nothing and opens no files but its record and its state files.** It talks to one
+  address, the model server. The tool's own key for that server (`Authorization`) is passed on, and
+  never written to the record or the state files. A record or state file it makes is readable by
+  its owner only (where the system has such rights), and by default both lie in a folder of the
+  user's own, outside any project (section 5). *Guarantee.*
 - **Everything it decides goes into the record**, one line of JSON per event (section 5).
 
 What stays the model's: what it writes into the notes. *A hope, and the one this method rests on.*
@@ -162,7 +179,8 @@ outside it. Whatever the agent does is confined to the workspace.
   environment is isolated.
 - In the proxy's container, set `SMALL_HOURS_UPSTREAM` to the model server's container name and port,
   `SMALL_HOURS_ADDR=0.0.0.0` (the proxy then listens on the internal network; publish no port), and `SMALL_HOURS_LOG`
-  to a path on a volume that the agent's container does not mount. The agent's endpoint is
+  to a path on a volume that the agent's container does not mount; the state folder goes beside it,
+  so that a container made anew still finds every session. The agent's endpoint is
   `http://<proxy container>:8098/v1`.
 - A virtual machine isolates more strongly than a container, but needs the GPU passed through to it
   (PCI passthrough). A container is the simpler route to this deployment.
@@ -217,13 +235,17 @@ the person watching it. Do not leave such a job running unattended.
 | `SMALL_HOURS_ADDR` | `127.0.0.1`, beside the agent. In a container of its own: `0.0.0.0`, on the environment's internal network, with no port published | The proxy has no login of its own. Whoever reaches its port reaches the model server through it. |
 | `SMALL_HOURS_PASS` | Leave it, unless your agent needs another request of the model server's | What goes on besides chat completions, untouched: entries split by commas, each a path with `GET` or `POST` before it (`GET` where none is given). The default is `GET /v1/models, GET /models, GET /props, GET /health`. A list of your own takes its place, so name those again that you still need. `*` lets every GET and POST request through, as an empty value lets none. Where an agent stops on a 404 that names this setting, the record's `not passed on` line says which request it was; add it only if it changes nothing on the model server. |
 | `SMALL_HOURS_LOG` | Leave it, or a file outside the workspace | Not set, the record goes to `small-hours/small-hours.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and macOS, under `%LOCALAPPDATA%` on Windows: on Linux and macOS in a folder with mode 0700 and a file with mode 0600, on Windows with the permissions of `%LOCALAPPDATA%` (by default the user account and the system's administrators). It holds the notes word for word, and the notes quote what the model read: inside the project the agent could read it, and one `git add -A` would publish it. |
+| `SMALL_HOURS_STATE` | Leave it: the folder `small-hours-sessions` beside the record. `off` keeps no state | A file per session, written after every request and every clear and read back at the start, so that a restart of the proxy loses no session's place or notes. Like the record, the files hold the notes word for word, and each session's first message as well: keep them where the agent cannot read them. On Linux and macOS the folder gets mode 0700 and the files 0600. A file unused for 30 days is deleted at the start. |
+| `SMALL_HOURS_KEEPALIVE` | 10, as it comes. `0` sends none | Seconds between the lines that a streaming tool gets while its request waits for the notes. A tool whose reader of event streams does not pass over comment lines (lines that begin with a colon) would need `0`; then its time limit must be longer than the notes take. |
 | `SMALL_HOURS_SESSION_HEADER` | Leave it, unless two sessions at once may begin with the same first message | The proxy reads the header `X-Small-Hours-Session` where a request carries one: requests with different values never share a memory. Where your tool can be set to send a header of its own (look for headers in its provider settings), give each job its own value. Where a front end already sends a header that names its chat, put that header's name here. |
 
-**One thing to leave alone while a session runs.** Do not restart the proxy: what it knows of a
-session (the place, the notes) is in its memory only. After a restart the tool's whole history goes
-on to the model server; where it is longer than the window, the server refuses it, and the proxy
-clears with notes written from the session's first message and the model's last three answers alone
-(section 1). The job goes on, with less to go on. Two sessions that begin with the same
+**A restart of the proxy while a session runs is harmless, where its state folder survives it.**
+What the proxy knows of a session (the place, the notes) is in its state folder as well as in its
+memory, and the tool's next request after a restart goes on where it stood. Without the folder
+(`SMALL_HOURS_STATE=off`, or a container made anew without a volume for it) the tool's whole
+history goes on to the model server; where it is longer than the window, the server refuses it, and
+the proxy clears with notes written from the session's first message and the model's last three
+answers alone (section 1). The job goes on, with less to go on. Two sessions that begin with the same
 first message may run through one proxy at the same time: they are told apart by what each sent
 last. Only two whose histories are the same word for word, call numbers included (a model server
 that numbers calls the same way every time, a model that answers the same), need the header.
@@ -333,8 +355,9 @@ asserts nothing), and prints why it fails.
   It is no safety measure. For a job of hours with nobody watching, run the agent in an isolated
   environment (section 2, "Deployment"); without one, supervise it.
 - **It keeps no secret.** The record holds the model's notes word for word, and with them whatever
-  the agent took from the files it read. That is why by default it lies outside the workspace and, on
-  Linux and macOS, only its owner can read it. Treat the record like the work itself.
+  the agent took from the files it read; the state files hold the notes too, and each session's
+  first message. That is why by default both lie outside the workspace and, on Linux and macOS, only
+  their owner can read them. Treat them like the work itself.
 
 ## 5. How to see that it works
 
@@ -347,8 +370,11 @@ session that began with the same first message has the same name with `-2` after
 
 | Line | Means | Look for |
 |---|---|---|
-| `start` | The proxy came up, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit is from: `SMALL_HOURS_LIMIT`, or the window the model server reported. |
-| `request` | One request of the tool went on and was answered. | `status` 200. `tokens`: the memory after the answer. `messages` and `bytes_in` grow for the whole session (the tool's own history); `sent_messages` and `bytes_sent` fall back at every clear. `full: true` means the notes are asked for at the next request. `estimate`: the tokens reckoned from the request's size before it went on (none on a session's first request); `prompt`: what the model server counted for the request that went. Where nothing was cleared at that request, the two can be set side by side: that is how close the reckoning comes with your model. |
+| `start` | The proxy came up, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit is from: `SMALL_HOURS_LIMIT`, or the window the model server reported. `state` is the state folder, or `off`; `keepalive` the seconds between keep-alive lines. |
+| `state` | The sessions read back from the state folder at the start. | `restored`: how many; after a restart in the middle of a job, at least the one that was running. `deleted`: files unused for 30 days, and pieces of files whose writing never ended. |
+| `state unreadable` | A file in the state folder that is no session's state the proxy can read. | `file` and `why`. It is left where it is; a session it stood for starts afresh. |
+| `state not saved` | A session's state could not be written. | `why`: a full disk, or a folder whose rights changed. The session goes on; a restart before its next request would not find its place. |
+| `request` | One request of the tool went on and was answered. | `status` 200. `tokens`: the memory after the answer. `messages` and `bytes_in` grow for the whole session (the tool's own history); `sent_messages` and `bytes_sent` fall back at every clear. `full: true` means the notes are asked for at the next request. `estimate`: the tokens reckoned from the request's size before it went on (none on a session's first request); `prompt`: what the model server counted for the request that went. Where nothing was cleared at that request, the two can be set side by side: that is how close the reckoning comes with your model. `keepalive`: how many keep-alive lines the tool got while it waited. `usage_dropped`: the piece with the count alone was kept from a tool that did not ask for it. `error_in_stream`: a refusal that reached the tool as the stream's last event (after keep-alive lines), in the model server's words. |
 | `request` with `place` | How the place of the last clear was found in the tool's history. | `nothing replaced yet` before the first clear, `found` after it. `found (N of the M messages replaced had changed their content)` is a tool that prunes its history: harmless. **`moved back`** or **`began again`** means the tool changed its history itself: its own tidying is still on. |
 | `request` with `cleared` | The notes were asked for at this request. | `full_by` says what found the full memory: `estimate` (the request's size, before it went on) or `count` (the answer before it). `true`: the memory was cleared, with fresh notes or without them (the `clear` line says which). `false` means three tries brought no notes: read the `notes` lines before it. |
 | `request` with `refused` | The model server turned the tool's request down. | `room: true`: it did not fit into the window; the notes were asked for, the memory cleared (`cleared: true`), the request sent again, and `status` is what came then. `room: false`: another refusal, which went to the tool as it came; `error` holds the model server's words. |
@@ -404,4 +430,6 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
 - **The model stops when its checks pass**, and does no more than they ask (section 3).
 - **Not tested:** macOS, a real job on another model server than llama.cpp (Ollama has had the short
   made-up job only), a third agent tool, a job of more than two hours, a person typing in the
-  middle, two sessions at once, a tool that hands back pictures.
+  middle, two sessions at once, a tool that hands back pictures. A restart in the middle of a job
+  and the keep-alive lines have been tried against the stand-in model server of the tests only, not
+  yet with Pi, OpenCode and a real model.
