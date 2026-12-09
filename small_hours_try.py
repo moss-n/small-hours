@@ -115,8 +115,11 @@ def free_port():
     return port
 
 
-def wait_for(port, seconds=15):
+def wait_for(port, proxy, seconds=15):
+    """Whether the proxy listens on PORT within SECONDS; False at once where it has ended."""
     for _ in range(seconds * 10):
+        if proxy.poll() is not None:
+            return False
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
             return True
@@ -222,8 +225,14 @@ def main():
                 {"role": "user", "content": TASK}]
     reads, hand_ins, done_after, problem, sent, t0 = 0, 0, None, "", 0, time.time()
     try:
-        if not wait_for(port):
-            print("the proxy did not come up; what it printed: %s" % said_path)
+        if not wait_for(port, proxy):
+            said.flush()
+            with open(said_path, "rb") as f:
+                lines = f.read().decode("utf-8", "replace").strip().splitlines()
+            print("The proxy did not come up%s. What it printed (%s):"
+                  % ("" if proxy.poll() is None else " (it ended with exit code %d)" % proxy.returncode, said_path))
+            for line in lines[-20:] or ["(nothing)"]:
+                print("    " + line[:300])
             return 2
         for n in range(1, args.requests + 1):
             body = {"model": args.model, "messages": messages, "tools": TOOLS, "stream": True, "max_tokens": args.max_tokens}

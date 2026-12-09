@@ -18,7 +18,7 @@ needs no plugin; the agent needs two configuration changes.
 
 ## Architecture
 
-![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server and appends every clear to its record.](https://raw.githubusercontent.com/moss-n/small-hours/v0.3.0/architecture.svg)
+![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server, appends every clear to its record and keeps each session's state beside it.](https://raw.githubusercontent.com/moss-n/small-hours/v0.4.0/architecture.svg)
 
 | Component | Role | Provided by |
 |---|---|---|
@@ -29,7 +29,7 @@ needs no plugin; the agent needs two configuration changes.
 | **Task prompt** | The session's first message: the whole job as ordered steps, each with a command that checks it | The user, for each job |
 
 The components that are set up once can be set up by hand or by a coding assistant following
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md).
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md).
 
 The diagram shows the recommended deployment: the model server runs inside the isolated environment,
 and nothing inside it has network access. When the model server has to run elsewhere, for example on
@@ -37,7 +37,7 @@ a host whose GPU the environment cannot use, the environment may reach that serv
 through a filter that admits chat completion requests only. Small Hours is such a filter where it is
 the environment's only route to the server: it forwards chat completions and a short list of
 read-only requests, and refuses the rest of the server's API.
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
 isolated environment, do not leave a job running unattended.
 
 ## Requirements
@@ -54,9 +54,10 @@ isolated environment, do not leave a job running unattended.
 
 | Platform | Status |
 |---|---|
-| Linux | Tested on Ubuntu 24.04 with Python 3.12: the unit tests, and every run listed under [Tested configuration](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#tested-configuration) |
-| Windows | Tested on Windows 10 with Python 3.9: the unit tests |
-| macOS | Not tested. The code has no platform-specific parts other than the record's default location, which on macOS is the same as on Linux |
+| Linux | Tested on Ubuntu 24.04 with Python 3.12: every run listed under [Tested configuration](https://github.com/moss-n/small-hours/blob/v0.4.0/README.md#tested-configuration). The unit tests: on Debian 13 with Python 3.12 |
+| Windows | Tested on Windows 10 with Python 3.9 and 3.13: the unit tests |
+| macOS | Not tested. The code's platform-specific parts (the record's default location, the lock on the state folder, how the port is held) take the same path on macOS as on Linux |
+| Windows Subsystem for Linux 1 | Works, with two differences, as its network calls follow Windows rules: another program can listen on Small Hours' port beside it, and an agent that hangs up is not always noticed. WSL 2 runs a Linux kernel and has neither |
 
 ## Quick start
 
@@ -71,9 +72,9 @@ The commands below are those of the installed package. To run the files instead,
    closing it off. Run the model server inside it where possible; otherwise let the environment
    reach the model server and nothing else. Small Hours removes the point at which a full context
    window used to stop an agent, so an agent with shell access can run for hours without
-   supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2.
+   supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md), section 2.
 2. **Install Small Hours** where it will run, as set out in
-   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2:
+   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md), section 2:
 
    ```sh
    pipx install small-hours
@@ -94,7 +95,7 @@ The commands below are those of the installed package. To run the files instead,
    the history, and the job completes. Nothing the model writes is executed.
 4. **Configure the coding agent:** set its model server endpoint to the address Small Hours listens
    on (by default `http://127.0.0.1:8098/v1`), and turn off its built-in compaction, which would
-   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md) gives the settings for Pi
+   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md) gives the settings for Pi
    and OpenCode.
 
 ### For each job
@@ -111,7 +112,8 @@ The commands below are those of the installed package. To run the files instead,
    $env:SMALL_HOURS_UPSTREAM = "127.0.0.1:8080"; small-hours
    ```
 
-   llama.cpp reports its context window, and Small Hours sets its limit to three quarters of it.
+   `127.0.0.1:8080`, where llama.cpp's server listens unless told otherwise, is also Small Hours'
+   default. llama.cpp reports its context window, and Small Hours sets its limit to three quarters of it.
    Ollama (default port 11434) does not report it: set `SMALL_HOURS_LIMIT` to three quarters of the context
    size that `ollama ps` shows under CONTEXT (for 32,768: `SMALL_HOURS_LIMIT=24576`). Small Hours does not
    start without a limit.
@@ -122,7 +124,7 @@ The commands below are those of the installed package. To run the files instead,
    unattended; outside one, supervise it.
 4. **Review the result** when the agent stops, and run the checks. The record holds every clear with
    the notes the model wrote; Small Hours prints its path at startup (see
-   [Configuration](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#configuration)). The notes quote what the model read, so handle the record with
+   [Configuration](https://github.com/moss-n/small-hours/blob/v0.4.0/README.md#configuration)). The notes quote what the model read, so handle the record with
    the same care as the workspace.
 
 **llama.cpp and Ollama differ in one respect.** llama.cpp enforces the notes request: Small Hours
@@ -184,7 +186,10 @@ Six further functions:
 - **It keeps a waiting agent's stream open.** While Small Hours asks the model for its notes, the
   agent's request waits, for half a minute to several minutes. An agent that streams receives a
   comment line of the event stream every 10 seconds (`SMALL_HOURS_KEEPALIVE`), which stream readers
-  skip, so a short read timeout on the agent's side does not end the request.
+  skip; for an agent whose read timeout counts bytes, that keeps the request alive. Set the agent's
+  own timeout longer than the notes take as well:
+  [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md)
+  gives the settings for Pi and OpenCode.
 - **It makes room when a request does not fit.** One step can take the history past the context
   window (several large tool results at once). The estimate usually finds the limit before such a
   request goes out; when it comes out low, the model server rejects the agent's request as too
@@ -211,7 +216,7 @@ Six further functions:
   total (RTX 5080 and RTX 3060 Ti).
 - **Deployment:** Small Hours and the agent in a virtual machine (Ubuntu 24.04, Python 3.12) with no
   network access except to the model server, through a filter that admits chat completion requests
-  only: the alternative deployment of [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md), section 2.
+  only: the alternative deployment of [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md), section 2.
 - **Agents:** Pi 1.6.0 and OpenCode 2.3.2, each with its built-in compaction off; a limit of 49,152
   tokens.
 - **Job:** unit tests for a 17,000-line application that had none, as twelve steps in one task
@@ -234,7 +239,7 @@ Small Hours behaves the same way on every run. Three things outside it decide th
   no check tests is not enforced.
 - **The limit fits the context window**, and the agent's built-in compaction is off.
 
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.3.0/USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.4.0/USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
 OpenCode configuration, a task-prompt template to give to the assistant that writes the jobs, and
 how to read the record.
 
@@ -243,7 +248,7 @@ how to read the record.
 - **One-shot jobs, not chat.** Only the session's first message is carried across clears. A message
   sent during the session reaches the model once and is not preserved after the next clear.
 - **Not a sandbox.** Small Hours changes what the model receives, not what the agent can do.
-  Isolation is the job of the deployment (see [Architecture](https://github.com/moss-n/small-hours/blob/v0.3.0/README.md#architecture)).
+  Isolation is the job of the deployment (see [Architecture](https://github.com/moss-n/small-hours/blob/v0.4.0/README.md#architecture)).
 - **No authentication.** Small Hours listens on `127.0.0.1` by default. Any client that can reach
   its port can use the model server through it.
 - **Only chat completions are managed.** Requests in other API formats (`/v1/responses`) get no
@@ -271,6 +276,11 @@ how to read the record.
   the agent.
 - **Sessions with identical histories.** Two concurrent sessions whose histories are identical,
   tool call IDs included, cannot be told apart without the `X-Small-Hours-Session` header.
+- **The notes can carry what the model read.** The notes are the model's own account of the files
+  and outputs it read, and the next step is its own choice. Text in the workspace that addresses the
+  model as instructions can find its way into the notes, and from there into every request until
+  the next clear. Small Hours does not filter the notes: the isolated environment and the checks in
+  the task prompt are what limit the effect.
 - **Note quality depends on the model.** Small Hours guarantees that the notes are requested and,
   with a server that enforces `"tool_choice": "required"` (such as llama.cpp), that they are written.
   Their content, and the choice of next step, are the model's.
@@ -280,13 +290,16 @@ how to read the record.
 
 ## Configuration
 
-All settings are environment variables. Usually only `SMALL_HOURS_UPSTREAM` needs to be set, and
-`SMALL_HOURS_LIMIT` for a server that does not report its context window. `small-hours --version`
-prints the version, and `--help` a short summary.
+All settings are environment variables. With llama.cpp's server on its default port none needs to
+be set; for another server, set `SMALL_HOURS_UPSTREAM`, and `SMALL_HOURS_LIMIT` for a server that
+does not report its context window. An empty value leaves a setting at its default (for
+`SMALL_HOURS_PASS` and `SMALL_HOURS_SESSION_HEADER` it means none), and a value Small Hours cannot
+read stops it at startup with a message that names the setting. `small-hours --version` prints the
+version, and `--help` every setting with its default.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SMALL_HOURS_UPSTREAM` | `127.0.0.1:8099` | Model server address, `host:port`, plain HTTP |
+| `SMALL_HOURS_UPSTREAM` | `127.0.0.1:8080` | Model server address, `host:port`, plain HTTP (`http://` before it is accepted; `https://` and a path are not) |
 | `SMALL_HOURS_LIMIT` | Three quarters of the context window the server reports | Token count at which the context counts as full: the count of the previous response (prompt plus completion, as counted by the server), or the estimate for the request about to be forwarded. llama.cpp reports its window; for a server that does not, such as Ollama, it must be set |
 | `SMALL_HOURS_ADDR`, `SMALL_HOURS_PORT` | `127.0.0.1`, `8098` | Address and port Small Hours listens on |
 | `SMALL_HOURS_PASS` | `GET /v1/models, GET /models, GET /props, GET /health` | Requests other than chat completions that are forwarded unchanged, separated by commas: a path, with `GET` or `POST` before it (`GET` when none is given), compared without its query. `*` forwards every GET and POST request; an empty value, none. Anything not listed gets a 404 |
@@ -314,8 +327,16 @@ hold each session's first message and the notes verbatim. On Linux and macOS the
 with mode 0700, and each file gets mode 0600; on Windows they inherit the permissions of the folder
 they are in.
 
+**One Small Hours per record.** While Small Hours runs, it holds a lock on its state folder; a
+second Small Hours with the same record, or the same `SMALL_HOURS_STATE`, exits at startup with a
+message that names both settings. Give each one its own `SMALL_HOURS_LOG` (and its own
+`SMALL_HOURS_PORT`).
+
 If the record cannot be written, Small Hours exits at startup with a message that names `SMALL_HOURS_LOG`;
-if the state folder cannot be created or written, with one that names `SMALL_HOURS_STATE`.
+if the state folder cannot be created or written, with one that names `SMALL_HOURS_STATE`; if its
+port is in use, with one that names `SMALL_HOURS_PORT`. The record is never trimmed: Small Hours
+opens it only for the moment of each write, so it can be moved or deleted at any time, and the next
+line starts a new file.
 
 ## Files
 
@@ -332,4 +353,4 @@ if the state folder cannot be created or written, with one that names `SMALL_HOU
 
 ## License
 
-MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.3.0/LICENSE).
+MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.4.0/LICENSE).

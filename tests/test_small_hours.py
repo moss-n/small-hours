@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,9 +29,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROXY_DIR = os.path.dirname(HERE)
 STAND_IN = os.path.join(HERE, "canned-model.py")
 sys.path.insert(0, PROXY_DIR)
-os.environ.pop("SMALL_HOURS_PASS", None)        # the module's own list is the default one
-os.environ.pop("SMALL_HOURS_STATE", None)       # each proxy keeps its state beside its own record, in a folder of its test
-os.environ.pop("SMALL_HOURS_KEEPALIVE", None)
+# The tests start from the module's defaults: no setting of the user's, and none of the stand-in's, reaches
+# the module or a proxy they start (each proxy keeps its state beside its own record, in a folder of its
+# test). Every file they write goes into one folder, their processes' temporary files too: it is removed
+# at the end where every check passed, and kept and named where one did not.
+for name in [k for k in os.environ if k.startswith(("SMALL_HOURS_", "CANNED_"))]:
+    del os.environ[name]
+ROOT = tempfile.mkdtemp(prefix="small-hours-tests-")
+tempfile.tempdir = ROOT
+for name in ("TMPDIR", "TEMP", "TMP"):
+    os.environ[name] = ROOT
 os.environ["SMALL_HOURS_LOG"] = os.path.join(tempfile.mkdtemp(prefix="small-hours-unit-"), "record.jsonl")
 import small_hours as mp
 
@@ -41,6 +49,14 @@ def check(name, ok, detail=""):
     print("%s  %s%s" % ("ok   " if ok else "FAIL ", name, "" if ok else "   " + str(detail)[:300]))
     if not ok:
         FAILED.append(name)
+
+
+def attempt(f):
+    """What f() gives, or the exception it raises, so that a check can say which."""
+    try:
+        return f()
+    except Exception as e:
+        return e
 
 
 def user(text):
@@ -693,6 +709,33 @@ start, code, printed, asked = start_of(0, 5000, more={"SMALL_HOURS_LOG": nowhere
 check("a record that cannot be written stops the proxy at its start, with a line that says what to set",
       start is None and code == 2 and "the record cannot be written" in printed and "SMALL_HOURS_LOG" in printed, (code, printed[:300]))
 
+# ---- the settings ---------------------------------------------------------------------------------
+# A value that cannot be read stops the proxy at its start, with a line for each such setting that says
+# what it must be, and nothing is written. An empty value, or one of spaces alone, is no value: the
+# setting keeps its default (an empty SMALL_HOURS_ADDR would otherwise listen on every address).
+bad = {"SMALL_HOURS_PORT": "0", "SMALL_HOURS_LIMIT": "lots", "SMALL_HOURS_TRIES": "0", "SMALL_HOURS_TIMEOUT": "nan",
+       "SMALL_HOURS_ALWAYS": "yes", "SMALL_HOURS_RESULT_CHARS": "-1", "SMALL_HOURS_KEEPALIVE": "-1",
+       "SMALL_HOURS_UPSTREAM": "https://127.0.0.1:8080"}
+start, code, said, asked = start_of(0, 5000, more=bad)
+check("settings it cannot read stop the proxy at its start, with a line for each that names it and its value, and nothing is written",
+      start is None and code == 2 and all("%s is %r" % (k, v) in said for k, v in bad.items()) and not os.listdir(start_of.work),
+      (code, said[:800], os.listdir(start_of.work)))
+start, code, said, asked = start_of(0, 5000, more={"SMALL_HOURS_ADDR": "", "SMALL_HOURS_TRIES": "  "})
+check("an empty setting keeps its default: an empty SMALL_HOURS_ADDR listens on 127.0.0.1, not on every address",
+      start is not None and start.get("addr") == "127.0.0.1" and start.get("tries") == 3 and " on 127.0.0.1:" in said, (start, code, said[:300]))
+start, code, said, asked = start_of(0, 5000)
+check("the record's time is the date, the time to the second and the offset from UTC (ISO 8601)",
+      start is not None and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}", str(start.get("t"))) is not None, start)
+read_upstream = getattr(mp, "upstream", None)
+taken = {t: attempt(lambda t=t: read_upstream(t)) for t in ("127.0.0.1:8080", "http://localhost:8080/", "HTTP://localhost:8080", "[::1]:8080")}
+refused = {t: attempt(lambda t=t: read_upstream(t)) for t in ("https://127.0.0.1:8080", "127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1/",
+                                                              "127.0.0.1", ":8080", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:80 80")}
+check("SMALL_HOURS_UPSTREAM is host:port: http:// before it and a slash after it are taken off; https://, a path, a missing host or "
+      "port and a port out of range are refused",
+      taken == {"127.0.0.1:8080": ("127.0.0.1", 8080), "http://localhost:8080/": ("localhost", 8080), "HTTP://localhost:8080": ("localhost", 8080),
+                "[::1]:8080": ("[::1]", 8080)}
+      and all(isinstance(e, ValueError) for e in refused.values()), (taken, refused))
+
 # ---- a window that is already full ----------------------------------------------------------------------
 # One step can take a conversation from under the limit to nearly the end of the window (several long
 # results at once). Then the request for the notes may not fit (its answer cut where the window ends, or
@@ -727,7 +770,8 @@ def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_ch
     """A model server with a window, in this process. A request's size is what windowed_size counts; one
     larger than the window is turned down as llama.cpp's server does it (400,
     exceed_context_size_error), and an answer that does not fit what is left is cut where the window
-    ends (finish_reason "length", its call unfinished). The request for the notes (the notes tool alone)
+    ends (finish_reason "length", its call unfinished); so are the notes where they come to more than the
+    request's max_tokens (or max_completion_tokens) allows. The request for the notes (the notes tool alone)
     gets a call of it, of notes_cost tokens; with stray, a call of bash instead. Any other request: a
     call of bash that prints step_chars characters, `steps` times, and at step burst_at `burst` such
     calls at once that print burst_chars each (with dense, characters that count a token each); then a
@@ -766,7 +810,7 @@ def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_ch
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             size = windowed_size(body["messages"], dense)
             notes = [t["function"]["name"] for t in body.get("tools") or []] == ["notes"]
-            entry = {"size": size, "notes": notes, "messages": body["messages"], "status": 200}
+            entry = {"size": size, "notes": notes, "messages": body["messages"], "status": 200, "fields": sorted(body)}
             seen.append(entry)
             if refuse:
                 entry["status"] = refuse
@@ -783,6 +827,10 @@ def windowed_model(window, steps, burst_at=0, burst=3, burst_chars=6000, step_ch
                 time.sleep(notes_delay)
                 state["noted"] = True
                 args = json.dumps({"notes": "# Notes of the windowed model\n- steps done: %d" % state["steps"], "next": "go on with the next step"})
+                cap = body.get("max_tokens") or body.get("max_completion_tokens")
+                if isinstance(cap, int) and notes_cost > cap:
+                    entry["finish"] = "length"
+                    return self.answer(size, cap, [("notes", args[:len(args) // 2])], "length")
                 if size + notes_cost > window:
                     entry["finish"] = "length"
                     return self.answer(size, window - size, [("notes", args[:len(args) // 2])], "length")
@@ -833,12 +881,12 @@ def post_timed(port, body):
     return resp.status, answer, data, head
 
 
-def windowed_session(port, most=60, prior=0, picture_at=0, heads=None, raws=None):
+def windowed_session(port, most=60, prior=0, picture_at=0, heads=None, raws=None, extra=None):
     """A made-up tool that keeps its whole history and sends all of it with every request; it runs every
     call of an answer and hands back what each printed. With prior, its history holds that many steps
     already when it starts (as after a restart of the proxy); with picture_at, the results of that step
     are followed by a message with a picture (PICTURE). `heads` gets how long the head of every answer
-    took to come, `raws` every answer as it came. (its messages, the status of every request, the last
+    took to come, `raws` every answer as it came; `extra` goes into every request. (its messages, the status of every request, the last
     thing it got: the model's last word, or the HTTP status that ended it)."""
     messages = [{"role": "system", "content": "You are a tool's agent."}, user("Run the steps, then say so.")]
     for n in range(prior):
@@ -847,7 +895,7 @@ def windowed_session(port, most=60, prior=0, picture_at=0, heads=None, raws=None
     statuses, done = [], 0
     for _ in range(most):
         status, answer, data, head = post_timed(port, {"model": "m", "messages": messages, "tools": [BASH], "stream": True,
-                                                       "stream_options": {"include_usage": True}})
+                                                       "stream_options": {"include_usage": True}, **(extra or {})})
         statuses.append(status)
         if heads is not None:
             heads.append(head)
@@ -867,7 +915,7 @@ def windowed_session(port, most=60, prior=0, picture_at=0, heads=None, raws=None
     return messages, statuses, "did not end"
 
 
-def run_windowed(limit, prior=0, picture_at=0, proxy_env=None, **model):
+def run_windowed(limit, prior=0, picture_at=0, proxy_env=None, agent=None, **model):
     work = tempfile.mkdtemp(prefix="small-hours-window-")
     server, seen = windowed_model(**model)
     port = free_port()
@@ -878,7 +926,7 @@ def run_windowed(limit, prior=0, picture_at=0, proxy_env=None, **model):
     try:
         if not wait_for(port):
             return None
-        messages, statuses, last = windowed_session(port, prior=prior, picture_at=picture_at, heads=heads, raws=raws)
+        messages, statuses, last = windowed_session(port, prior=prior, picture_at=picture_at, heads=heads, raws=raws, extra=agent)
     finally:
         p.terminate()
         p.wait(timeout=10)
@@ -1081,11 +1129,11 @@ else:
     after = [r for r in got["second"] if r["event"] == "request"]
     kept = [r for r in got["second"] if r["event"] == "state"]
     unreadable = [r for r in got["second"] if r["event"] == "state unreadable"]
-    check("the state of a session is kept in a file of its own, in a folder beside the record: one file for the one session",
-          bool(before) and got["files"] == [before[0]["conv"] + ".json"] and any(r["event"] == "clear" for r in got["first"]), (got["files"], before[:1]))
+    check("the state of a session is kept in a file of its own, in a folder beside the record: one file for the one session, and the lock",
+          bool(before) and got["files"] == sorted([before[0]["conv"] + ".json", "lock"]) and any(r["event"] == "clear" for r in got["first"]), (got["files"], before[:1]))
     check("after a restart the proxy finds the session again (one restored); a file it cannot read is named in the record and left where it is; a file unused for 31 days and a piece whose writing never ended are deleted",
           len(kept) == 1 and kept[0]["restored"] == 1 and kept[0]["deleted"] == 2 and [r["file"] for r in unreadable] == ["0123456789abcdef.json"]
-          and got["files_after"] == sorted(["0123456789abcdef.json", before[0]["conv"] + ".json"]), (kept, unreadable, got["files_after"]))
+          and got["files_after"] == sorted(["0123456789abcdef.json", before[0]["conv"] + ".json", "lock"]), (kept, unreadable, got["files_after"]))
     first_after = got["arrived_after"][0]["messages"] if got["arrived_after"] else []
     check("the tool's first request after the restart finds its place in the same session: it goes on cleared, the model server gets the notes written before the restart, and the job ends",
           bool(after) and after[0]["conv"] == before[-1]["conv"] and after[0]["place"] == "found" and after[0]["bytes_sent"] < after[0]["bytes_in"] // 2
@@ -1093,7 +1141,7 @@ else:
           and any("all 30 steps are done" in t for t in got["texts"]),
           (after[:1], [mp.text_of(m)[:80] for m in first_after[:2]], got["texts"][:1]))
     if os.name == "posix":
-        check("... the folder is readable by its owner only (0700), and so is the session's file (0600)", got.get("modes") == [0o700, 0o600], got.get("modes"))
+        check("... the folder is readable by its owner only (0700), and so are the session's file and the lock (0600)", got.get("modes") == [0o700, 0o600, 0o600], got.get("modes"))
     else:
         print("     (not a POSIX system: the check of the state file's rights is left out)")
 
@@ -1112,6 +1160,66 @@ with open(nowhere_file, "w") as f:
 start, code, said, asked = start_of(0, 5000, more={"SMALL_HOURS_STATE": os.path.join(nowhere_file, "sessions")})
 check("a state folder that cannot be made stops the proxy at its start, with a line that names the setting and says it can be switched off",
       code == 2 and "SMALL_HOURS_STATE" in said and "or to off" in said, (code, said[:300]))
+
+# ---- one Small Hours to a state folder ----------------------------------------------------------------
+# Two that kept their sessions in one folder would write over each other's files and read them as their
+# own. The folder is locked for the one that has it; a second one stops at its start and says what to set.
+def launch(env):
+    """Starts the proxy with ENV (its whole environment) and waits until it listens on SMALL_HOURS_PORT or
+    ends. (the process, its exit code or None while it runs)."""
+    p = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for _ in range(150):
+        if p.poll() is not None:
+            return p, p.returncode
+        try:
+            socket.create_connection(("127.0.0.1", int(env["SMALL_HOURS_PORT"])), timeout=0.2).close()
+            return p, None
+        except OSError:
+            time.sleep(0.1)
+    return p, p.poll()
+
+
+def ended(p):
+    """Stops the process where it still runs: what it printed."""
+    if p.poll() is None:
+        p.terminate()
+    return p.communicate(timeout=10)[0].decode("utf-8", "replace")
+
+
+def record_of(path, until=None):
+    """The record at PATH; with UNTIL, it is read again for up to five seconds until it holds a line of that event."""
+    for _ in range(50 if until else 1):
+        lines = [json.loads(l) for l in io.open(path, encoding="utf-8") if l.strip()] if os.path.exists(path) else []
+        if not until or any(r.get("event") == until for r in lines):
+            break
+        time.sleep(0.1)
+    return lines
+
+
+work = tempfile.mkdtemp(prefix="small-hours-lock-")
+shared = os.path.join(work, "proxy.jsonl")
+base = {**os.environ, "SMALL_HOURS_UPSTREAM": "127.0.0.1:9", "SMALL_HOURS_LIMIT": "5000"}
+first, first_code = launch({**base, "SMALL_HOURS_PORT": str(free_port()), "SMALL_HOURS_LOG": shared})
+second, second_code = launch({**base, "SMALL_HOURS_PORT": str(free_port()), "SMALL_HOURS_LOG": shared})
+second_said = ended(second)
+third, third_code = launch({**base, "SMALL_HOURS_PORT": str(free_port()), "SMALL_HOURS_LOG": os.path.join(work, "other.jsonl"),
+                            "SMALL_HOURS_STATE": os.path.join(work, "small-hours-sessions")})
+third_said = ended(third)
+starts_while = [r for r in record_of(shared, "start") if r["event"] == "start"]
+ended(first)
+fourth, fourth_code = launch({**base, "SMALL_HOURS_PORT": str(free_port()), "SMALL_HOURS_LOG": shared})
+time.sleep(0.5)
+ended(fourth)
+starts_after = [r for r in record_of(shared) if r["event"] == "start"]
+check("a second Small Hours with the same record, and so the same state folder, stops at its start with a line that names "
+      "SMALL_HOURS_LOG and SMALL_HOURS_STATE, and writes nothing into the record",
+      first_code is None and second_code == 2 and "SMALL_HOURS_LOG" in second_said and "SMALL_HOURS_STATE" in second_said
+      and len(starts_while) == 1, (first_code, second_code, second_said[:300], len(starts_while)))
+check("... so does one with a record of its own and the same SMALL_HOURS_STATE",
+      third_code == 2 and "another Small Hours" in third_said, (third_code, third_said[:300]))
+check("... and once the first has stopped, the folder is free again", fourth_code is None and len(starts_after) == 2,
+      (fourth_code, len(starts_after)))
 
 # ---- the size check before a request goes on --------------------------------------------------------------
 # The count of an answer shows a full memory only at the next request, one step later, and one step of a
@@ -1147,6 +1255,23 @@ if got is not None:
           [(n["ok"], n.get("cut"), n.get("room")) for n in notes] == [(True, None, None)] and len(clears) == 1
           and all(e["status"] == 200 for e in got["seen"]) and set(got["statuses"]) == {200} and "all 14 steps are done" in got["last"],
           ([(n["try"], n["ok"], n.get("cut"), n.get("room")) for n in notes], [e["status"] for e in got["seen"]], got["last"][:160]))
+
+# An agent's own cap on the length of an answer (max_tokens, here 200 tokens) and its stop sequences are made
+# for its own answers; the notes take more (here 300 tokens). They stay out of the request for the notes, so
+# that the notes come whole at the first try; the agent's own requests carry them as it sent them.
+got = run_windowed(4500, window=6000, steps=14, burst_at=8, burst=2, burst_chars=3600, agent={"max_tokens": 200, "stop": ["</done>"]})
+if got is None:
+    check("the windowed model server and the proxy came up", False)
+else:
+    notes = [r for r in got["record"] if r["event"] == "notes"]
+    asked = [e for e in got["seen"] if e["notes"]]
+    own = [e for e in got["seen"] if not e["notes"]]
+    check("the agent's max_tokens and stop stay out of the request for the notes: the notes (300 tokens, more than the agent's 200) "
+          "come whole at the first try, and the agent's own requests carry both as it sent them",
+          [(n["ok"], n.get("cut"), n.get("room")) for n in notes] == [(True, None, None)] and len(asked) == 1
+          and not {"max_tokens", "stop"} & set(asked[0]["fields"]) and all({"max_tokens", "stop"} <= set(e["fields"]) for e in own)
+          and "all 14 steps are done" in got["last"],
+          ([(n["try"], n["ok"], n.get("cut"), n.get("room")) for n in notes], [e["fields"] for e in asked], got["last"][:160]))
 
 # ---- while the notes are written: keep-alive lines ------------------------------------------------------
 # The notes take the model a while (here 2 seconds; with a real model half a minute to minutes), and the
@@ -1349,12 +1474,364 @@ said = done.stdout.decode("utf-8", "replace")
 check("a list it cannot read stops the proxy at its start, with a line that names the setting and the entry, and nothing is written",
       done.returncode == 2 and "SMALL_HOURS_PASS" in said and "DELETE /api/delete" in said and not os.path.exists(env["SMALL_HOURS_LOG"]), (done.returncode, said[:300]))
 
+# ---- the port ---------------------------------------------------------------------------------------
+# While the proxy runs its port is its own: another program that asks for it with SO_REUSEADDR (which on
+# Windows lets two programs listen on one port, the requests going to either) does not get it, and a
+# second Small Hours on it stops at its start with a line that says what to set. Once the proxy is
+# stopped, a new one takes the port at once.
+server, _ = any_server()
+work = tempfile.mkdtemp(prefix="small-hours-port-")
+port = free_port()
+base = {**os.environ, "SMALL_HOURS_PORT": str(port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % server.server_address[1],
+        "SMALL_HOURS_LIMIT": "5000", "SMALL_HOURS_STATE": "off"}
+first, first_code = launch({**base, "SMALL_HOURS_LOG": os.path.join(work, "first.jsonl")})
+served = attempt(lambda: ask(port, "POST", "/v1/chat/completions", CHAT))
+other = socket.socket()
+other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+taken = attempt(lambda: (other.bind(("127.0.0.1", port)), other.listen(1)))
+other.close()
+second = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")],
+                          env={**base, "SMALL_HOURS_LOG": os.path.join(work, "second.jsonl")}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+second_code = attempt(lambda: second.wait(timeout=15))
+second_said = ended(second)
+ended(first)
+third, third_code = launch({**base, "SMALL_HOURS_LOG": os.path.join(work, "third.jsonl")})
+third_started = [r for r in record_of(os.path.join(work, "third.jsonl"), "start") if r["event"] == "start"]
+ended(third)
+server.shutdown()
+server.server_close()
+check("while the proxy runs its port is its own: another program that asks for it with SO_REUSEADDR does not get it",
+      first_code is None and isinstance(taken, OSError), (first_code, taken))
+check("... a second Small Hours on that port stops at its start, with a line that names SMALL_HOURS_PORT, and its record has no start line",
+      second_code == 2 and "SMALL_HOURS_PORT" in second_said and not [r for r in record_of(os.path.join(work, "second.jsonl")) if r["event"] == "start"],
+      (second_code, second_said[:300]))
+check("... and once the proxy has served a request and been stopped, a new one takes the port at once",
+      isinstance(served, tuple) and served[0] == 200 and third_code is None and len(third_started) == 1, (served, third_code))
+
+
+# ---- odd requests, odd answers, broken connections --------------------------------------------------
+def scripted_model(reply):
+    """A model server in this process that answers every POST with REPLY(handler, body), and keeps every
+    body it was sent, as it came."""
+    got = []
+
+    class Scripted(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            got.append(body)
+            reply(self, body)
+            self.close_connection = True
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Scripted)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, got
+
+
+def plain_reply(h, body):
+    data = b'{"choices": [{"index": 0, "message": {"role": "assistant", "content": "fine"}, "finish_reason": "stop"}]}'
+    h.send_response(200)
+    h.send_header("Content-Type", "application/json")
+    h.send_header("Content-Length", str(len(data)))
+    h.end_headers()
+    h.wfile.write(data)
+
+
+def proxy_before(server):
+    """Starts the proxy in front of SERVER, with a limit of 5,000 and a record of its own: (the process, its
+    port, the record's path)."""
+    env = {**os.environ, "SMALL_HOURS_PORT": str(free_port()), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % server.server_address[1],
+           "SMALL_HOURS_LIMIT": "5000", "SMALL_HOURS_LOG": os.path.join(tempfile.mkdtemp(prefix="small-hours-odd-"), "proxy.jsonl")}
+    p, _ = launch(env)
+    return p, int(env["SMALL_HOURS_PORT"]), env["SMALL_HOURS_LOG"]
+
+
+def chat_bytes(body):
+    raw = json.dumps(body).encode()
+    return (b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+            % len(raw)) + raw
+
+
+def raw_post(port, data):
+    """DATA sent to the proxy as it is, and all that came back until it closed the connection; the exception
+    where the connection broke before anything came."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    out = b""
+    try:
+        s.sendall(data)
+        while True:
+            piece = s.recv(65536)
+            if not piece:
+                return out
+            out += piece
+    except OSError as e:
+        return out or e
+    finally:
+        s.close()
+
+
+# A chat request of a shape the proxy does not manage goes on to the model server as it came, and the model
+# server says what is wrong with it; a request whose chunked body cannot be read is answered 400.
+server, bodies = scripted_model(plain_reply)
+proxy, port, rec = proxy_before(server)
+odd = [{"model": "m", "messages": [user("an odd one")], "stream": True, "stream_options": "yes"},
+       {"model": "m", "messages": [user("an odd one")], "chat_template_kwargs": ["no"]},
+       {"model": "m", "messages": ["no message"]}]
+answers = [raw_post(port, chat_bytes(b)) for b in odd]
+broken = raw_post(port, b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
+after = raw_post(port, chat_bytes({"model": "m", "messages": [user("a plain one")]}))
+record = record_of(rec)
+ended(proxy)
+server.shutdown()
+server.server_close()
+check("a chat request of a shape the proxy does not manage (stream_options or chat_template_kwargs no object, a message no "
+      "object) goes on to the model server as it came, and the record says why",
+      all(isinstance(a, bytes) and a.startswith(b"HTTP/1.1 200") for a in answers) and bodies[:3] == [json.dumps(b).encode() for b in odd]
+      and [r.get("why") for r in record if r["event"] == "not managed"]
+      == ["its stream_options is no object", "its chat_template_kwargs is no object", "a message is no object"],
+      ([a[:40] if isinstance(a, bytes) else a for a in answers], record[-4:]))
+check("a request whose chunked body cannot be read is answered 400, and the proxy goes on",
+      isinstance(broken, bytes) and broken.startswith(b"HTTP/1.1 400") and b"chunked body" in broken
+      and isinstance(after, bytes) and after.startswith(b"HTTP/1.1 200"), (broken, after[:60] if isinstance(after, bytes) else after))
+
+# The model server breaks off in the middle of an answer that is on its way to the agent. Its head went
+# already, so nothing can be put before it: a stream ends with an error as its last event, and an answer
+# that is no stream ends where it broke off. The record says broken.
+def half_stream(h, body):
+    h.send_response(200)
+    h.send_header("Content-Type", "text/event-stream")
+    h.send_header("Transfer-Encoding", "chunked")
+    h.end_headers()
+    piece = b'data: {"choices":[{"index":0,"delta":{"content":"half an answer"},"finish_reason":null}]}\n\n'
+    h.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+    h.wfile.flush()
+
+
+HALF = b'{"choices": [{"index": 0, "mess'
+
+
+def half_json(h, body):
+    h.send_response(200)
+    h.send_header("Content-Type", "application/json")
+    h.send_header("Content-Length", "400")
+    h.end_headers()
+    h.wfile.write(HALF)
+    h.wfile.flush()
+
+
+outcomes = []
+for reply, stream in ((half_stream, True), (half_json, False)):
+    server, _ = scripted_model(reply)
+    proxy, port, rec = proxy_before(server)
+    came = raw_post(port, chat_bytes({"model": "m", "messages": [user("an answer broken off")], "stream": stream}))
+    outcomes.append((came, [r for r in record_of(rec, "broken") if r["event"] == "broken"]))
+    ended(proxy)
+    server.shutdown()
+    server.server_close()
+(streamed, streamed_broken), (whole, whole_broken) = outcomes
+check("a stream the model server breaks off: the agent gets what came, then an error as the stream's last event (502), and no "
+      "second head in the middle of the stream; the record says broken",
+      isinstance(streamed, bytes) and streamed.startswith(b"HTTP/1.1 200") and b"half an answer" in streamed
+      and streamed.rstrip().endswith(b"}") and b'"code": 502' in streamed.rsplit(b"data: ", 1)[-1] and streamed.count(b"HTTP/1.1 ") == 1
+      and [r.get("why") for r in streamed_broken] == ["IncompleteRead"],
+      (streamed[-300:] if isinstance(streamed, bytes) else streamed, streamed_broken))
+check("an answer that is no stream and breaks off before its length: the agent gets what came and the connection ends, with no "
+      "second head; the record says broken",
+      isinstance(whole, bytes) and whole.startswith(b"HTTP/1.1 200") and whole.endswith(HALF) and whole.count(b"HTTP/1.1 ") == 1
+      and [r.get("why") for r in whole_broken] == ["IncompleteRead"], (whole[-300:] if isinstance(whole, bytes) else whole, whole_broken))
+
+# An agent that hangs up while its answer comes: the record says so (agent gone, not broken), and the proxy
+# stops reading the model server's answer, so that the model server can stop writing it.
+wrote = []
+
+
+def slowly(h, body):
+    h.send_response(200)
+    h.send_header("Content-Type", "text/event-stream")
+    h.send_header("Connection", "close")
+    h.end_headers()
+    n = 0
+    try:
+        for n in range(1, 81):
+            h.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"word %d "},"finish_reason":null}]}\n\n' % n)
+            h.wfile.flush()
+            time.sleep(0.05)
+        n += 1
+    except OSError:
+        pass
+    wrote.append(n)
+
+
+server, _ = scripted_model(slowly)
+proxy, port, rec = proxy_before(server)
+hangs_up = socket.create_connection(("127.0.0.1", port), timeout=20)
+hangs_up.sendall(chat_bytes({"model": "m", "messages": [user("an agent that hangs up")], "stream": True}))
+head = b""
+while b"\r\n\r\n" not in head:
+    piece = hangs_up.recv(4096)
+    if not piece:
+        break
+    head += piece
+hangs_up.close()
+for _ in range(100):
+    if wrote:
+        break
+    time.sleep(0.1)
+record = record_of(rec, "agent gone")
+ended(proxy)
+server.shutdown()
+server.server_close()
+check("an agent that hangs up while its answer comes: the record says so (agent gone, not broken), and the proxy stops reading "
+      "the model server's answer",
+      head.startswith(b"HTTP/1.1 200") and [r["event"] for r in record if r["event"] in ("agent gone", "broken")] == ["agent gone"]
+      and bool(wrote) and wrote[0] < 40, (head[:40], [r for r in record if r["event"] not in ("start", "state")], wrote))
+
+# A piece of an answer of an odd shape is passed over where it is read; the answer goes to the agent as it came.
+odd_pieces = [{"choices": ["x"]}, {"choices": "x"}, {"choices": [{"delta": "x"}]}, {"choices": [{"delta": {"tool_calls": "x"}}]},
+              {"choices": [{"delta": {"tool_calls": ["x"]}}]}, {"choices": [{"delta": {"tool_calls": [{"index": "1", "function": "x"}]}}]},
+              {"choices": [{"delta": {"tool_calls": [{"index": [1], "function": {"name": 5, "arguments": 6}}]}}]},
+              {"usage": {"prompt_tokens": 5, "completion_tokens": "many"}}, {"usage": {"prompt_tokens": True, "completion_tokens": 2}}]
+faults = []
+for piece in odd_pieces:
+    reader = mp.Answer()
+    tried = attempt(lambda: (reader.take(piece), reader.tokens(), reader.prompt()))
+    if isinstance(tried, Exception):
+        faults.append((piece, repr(tried)))
+counts = []
+for piece in odd_pieces[-2:]:
+    reader = mp.Answer()
+    reader.take(piece)
+    counts.append(attempt(lambda: (reader.tokens(), reader.prompt())))
+check("a piece of an answer of an odd shape (a choice, a call or a function that is no object, an index that is no number, a count "
+      "that is none) is passed over, not a fault, and a count that is no number counts as none",
+      not faults and counts == [(5, 5), (None, None)], (faults, counts))
+
+
+# A fault of the proxy's own while it serves a request: the agent gets 500 with a message in the place of a
+# dropped connection, the record names the fault, and the traceback goes to the console.
+class Faulty(mp.Handler):
+    def serve(self, conv, req, raw, system, rest):
+        raise RuntimeError("a fault made for the test")
+
+
+server = mp.Server(("127.0.0.1", 0), Faulty)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+console, sys.stderr = sys.stderr, io.StringIO()
+try:
+    answer = raw_post(server.server_address[1], chat_bytes({"model": "m", "messages": [user("a fault of the proxy's own")]}))
+finally:
+    console, sys.stderr = sys.stderr, console
+server.shutdown()
+server.server_close()
+errors = [r for r in record_of(mp.LOG) if r["event"] == "error"]
+check("a fault of the proxy's own: the agent gets 500 with a message, the record names the fault, and the traceback goes to the console",
+      isinstance(answer, bytes) and answer.startswith(b"HTTP/1.1 500") and b"an error of its own (RuntimeError)" in answer
+      and [r.get("why") for r in errors] == ["RuntimeError: a fault made for the test"] and "Traceback" in console.getvalue()
+      and "a fault made for the test" in console.getvalue(), (answer, errors, console.getvalue()[-300:]))
+
+# A connection that sends nothing is closed after a while, so that it does not hold a thread of the proxy's
+# for good (READ_TIMEOUT, 300 seconds; here 1 second).
+was = mp.Handler.timeout
+mp.Handler.timeout = 1
+server = mp.Server(("127.0.0.1", 0), mp.Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+silent = socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=10)
+t0 = time.time()
+closed = attempt(lambda: silent.recv(1))
+waited = time.time() - t0
+silent.close()
+server.shutdown()
+server.server_close()
+mp.Handler.timeout = was
+check("a connection that sends nothing is closed after READ_TIMEOUT (300 seconds; here 1), so that it does not hold a thread of the proxy's for good",
+      getattr(mp, "READ_TIMEOUT", None) == 300 and was == 300 and (closed == b"" or isinstance(closed, ConnectionError)) and waited < 5,
+      (was, closed, round(waited, 1)))
+
+
+# READ_TIMEOUT is for reading the request alone: every answer is written to a connection without a time
+# limit. A socket with a time limit waits for room before every write, and on Windows Subsystem for Linux 1
+# that wait can fail to end, holding the answer for the whole limit.
+class Watched(mp.Handler):
+    seen = []
+
+    def flush_headers(self):
+        Watched.seen.append((self.command, self.connection.gettimeout()))
+        mp.Handler.flush_headers(self)
+
+    def serve(self, conv, req, raw, system, rest):
+        self.head_to_agent(200, "application/json", 2)
+        self.to_agent(b"{}")
+
+
+server = mp.Server(("127.0.0.1", 0), Watched)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+written = [raw_post(server.server_address[1], data)[:12] for data in (
+    chat_bytes({"model": "m", "messages": [user("an answer written without a time limit")]}),
+    b"GET /not/passed/on HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    b"GET / two HTTP/1.1\r\n\r\n",
+    b"PUT / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")]
+server.shutdown()
+server.server_close()
+check("... and once the request is read, the connection has no time limit: no answer waits on it (the proxy's own, and "
+      "http.server's for a request it cannot read or a method it does not serve)",
+      written == [b"HTTP/1.1 200", b"HTTP/1.1 404", b"HTTP/1.1 400", b"HTTP/1.1 501"]
+      and [t for _, t in Watched.seen] == [None, None, None, None], (written, Watched.seen))
+
+# ---- how many sessions are kept ---------------------------------------------------------------------
+# The table keeps KEEP_MOST sessions in all (256; here 3), so that a proxy that runs for weeks does not grow
+# without end: the one used longest ago goes, its state file with it. At a start, the sessions of the
+# KEEP_MOST files used last are read back (here 2), and the other files are deleted.
+keep_most = getattr(mp, "KEEP_MOST", None)
+saved = ({k: list(v) for k, v in mp.table.items()}, dict(mp.made), mp.STATE)
+mp.table.clear()
+mp.made.clear()
+mp.KEEP_MOST, mp.STATE = 3, tempfile.mkdtemp(prefix="small-hours-keep-")
+convs = [mp.conversation_for([user("task number %d" % i)]) for i in range(5)]
+for c in convs:
+    mp.save(c)
+left = sorted(c.task for same in mp.table.values() for c in same)
+files = sorted(os.listdir(mp.STATE))
+check("the table keeps KEEP_MOST sessions in all (256; here 3): the one used longest ago goes, its state file with it, and is not written again",
+      keep_most == 256 and left == ["task number 2", "task number 3", "task number 4"] and len(mp.made) == 3
+      and [getattr(c, "gone", None) for c in convs] == [True, True, False, False, False]
+      and files == sorted(c.key + ".json" for c in convs[2:]), (keep_most, left, files))
+mp.table.clear()
+mp.made.clear()
+mp.KEEP_MOST = 2
+back = attempt(mp.load_state)
+check("... and at a start the sessions of the KEEP_MOST files used last are read back (here 2 of 3), and the other file is deleted",
+      back == (2, 1) and sorted(c.task for same in mp.table.values() for c in same) == ["task number 3", "task number 4"]
+      and sorted(os.listdir(mp.STATE)) == sorted(c.key + ".json" for c in convs[3:]), (back, sorted(os.listdir(mp.STATE))))
+mp.table.clear()
+mp.table.update(saved[0])
+mp.made.clear()
+mp.made.update(saved[1])
+mp.KEEP_MOST, mp.STATE = keep_most, saved[2]
+
 # ---- the version ---------------------------------------------------------------------------------
 done = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
 check("--version says the version and ends, and the version is three numbers",
       done.returncode == 0 and done.stdout.decode().strip() == "small-hours " + mp.__version__ and bool(re.match(r"^\d+\.\d+\.\d+$", mp.__version__)),
       (done.returncode, done.stdout[:100]))
 check("the server names itself with the version in its answers' Server header", mp.Handler.server_version == "small-hours/" + mp.__version__)
+done = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+help_text = done.stdout.decode("utf-8", "replace")
+with io.open(os.path.join(PROXY_DIR, "small_hours.py"), encoding="utf-8") as f:
+    read_by_code = sorted(set(re.findall(r'"(SMALL_HOURS_[A-Z_]+)"', f.read())))
+pages = {}
+for name in ("README.md", "USING-SMALL-HOURS.md"):
+    with io.open(os.path.join(PROXY_DIR, name), encoding="utf-8") as f:
+        pages[name] = f.read()
+missing = [(n, where) for n in read_by_code for where, text in [("--help", help_text)] + sorted(pages.items()) if n not in text]
+check("--help lists every setting the proxy reads, with its default, and README.md and USING-SMALL-HOURS.md name each",
+      done.returncode == 0 and len(read_by_code) == 13 and not missing, (read_by_code, missing))
+check("with no SMALL_HOURS_UPSTREAM the model server is at 127.0.0.1:8080, where llama.cpp's server listens unless told otherwise, "
+      "and --help says so", (mp.UP_HOST, mp.UP_PORT) == ("127.0.0.1", 8080) and "[127.0.0.1:8080]" in help_text,
+      ((mp.UP_HOST, mp.UP_PORT), help_text[-600:]))
 changelog = os.path.join(PROXY_DIR, "CHANGELOG.md")
 newest = ""
 if os.path.exists(changelog):
@@ -1416,6 +1893,11 @@ check("the command small-hours (small_hours.main) says the version, as the file 
 done = as_command("small_hours_try", "small-hours-try", "--help")
 check("the command small-hours-try (small_hours_try.main) answers --help with its settings",
       done.returncode == 0 and b"--upstream" in done.stdout and b"--model" in done.stdout, (done.returncode, done.stdout[:200]))
+done = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours_try.py"), "--upstream", "https://127.0.0.1:1", "--model", "m"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+said = done.stdout.decode("utf-8", "replace")
+check("small-hours-try, where the proxy does not start, says so at once with what the proxy printed (here: a model server it does not take)",
+      done.returncode == 2 and "did not come up" in said and "SMALL_HOURS_UPSTREAM" in said, (done.returncode, said[:400]))
 with io.open(os.path.join(PROXY_DIR, "README.md"), encoding="utf-8") as f:
     links = re.findall(r"\]\(([^)\s]+)\)", f.read())
 tagged = ("https://github.com/moss-n/small-hours/blob/v%s/" % mp.__version__,
@@ -1434,4 +1916,10 @@ check("every link of README.md is a full address, and one to a file of this repo
 
 print()
 print("all as expected" if not FAILED else "NOT as expected: %d check(s)" % len(FAILED))
+if FAILED:
+    print("The files of this run are kept for a look: %s" % ROOT)
+else:
+    shutil.rmtree(ROOT, ignore_errors=True)
+    if os.path.exists(ROOT):
+        print("Not every file of this run could be removed: %s" % ROOT)
 sys.exit(1 if FAILED else 0)

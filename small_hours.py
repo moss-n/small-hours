@@ -22,169 +22,134 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Small Hours: hours-long agent jobs on a small local model.
+"""Small Hours: hours-long coding-agent jobs on models with small context windows.
 
-A proxy between an agent tool and a model server that keeps one agent job going past the model's
-window.
+A proxy between a coding agent and an OpenAI-compatible model server (Chat Completions API). The
+agent is pointed at Small Hours as if it were the model server. Every request is forwarded and every
+response comes back as the model server sent it, with one exception: where the agent streams without
+asking for the token count, Small Hours asks for it, reads it, and removes the chunk that carries
+only the count.
 
-The agent tool (Pi, OpenCode, anything that speaks the chat-completions protocol) is pointed at
-this server and takes it for the model server. Every request goes on to the real one and the
-answer comes back as it is (but for the piece with the token count, where the tool did not ask for
-one). The proxy reads how many tokens each answer reports, and before a
-request goes on it reckons from the request's size how many tokens it holds. When that reckoning
-comes to the limit, or the count of the last answer passed it, the proxy first asks the model for
-its notes itself, before the request goes on (one tool on offer, a call of it required, thinking
-off), keeps them, and from then on sends, in the place of everything up to that point, one
-message: the task as the session's first message gave it, the notes, and the next action they
-name. The tool sees none of it. It goes on sending its whole history, and the proxy finds in
-every request the place up to which it has replaced it.
+When a session's context reaches the limit (by the token count of the previous response, or by an
+estimate of the next request from its size), Small Hours first asks the model for notes, in a
+request of its own: the conversation so far, an instruction, and a `notes` tool whose call is
+required, with thinking off. From then on it forwards one message in place of the history up to
+that point: the task (the session's first message, verbatim), the notes and the next step. The
+agent is not told: it keeps its full history and sends all of it with every request, and Small Hours
+finds its position in each one.
 
-It also cuts what a tool hands back, in a form that needs to know nothing of the tool. What it
-knows of each session (the place, the notes, the counts) it keeps in its memory and in a file of
-the session's own, so that a restart of the proxy loses nothing. It keeps no list of what was read,
-and no guard against a session that goes round.
+It also caps long tool results, makes room when a request does not fit the context window, keeps a
+waiting agent's stream open, keeps each session's state in a file so that a restart loses nothing,
+forwards only chat completions and the requests SMALL_HOURS_PASS lists, and writes a record of
+every decision. README.md says what it does and how to set it up; USING-SMALL-HOURS.md covers each
+behaviour, each setting and how to read the record. What the model writes into its notes is the
+model's; everything else here is code.
 
-What code holds to here, every time:
-  - a request counts as a full memory before it goes on where what it holds, reckoned in tokens
-    from its size in bytes at the rate that the model server's count gave for the last request of
-    the same conversation, comes to the limit (pictures are left out of the size: a picture costs
-    a count of tokens of its own, whatever its bytes); so does every request after an answer whose
-    count passed the limit. A reckoning is no count: where it comes out low, the count of the
-    answer finds the full memory, and the next request asks for the notes. A conversation's first
-    request is not reckoned: no count has come for it yet;
-  - at a full memory the tool's request does not go on before the model has been asked for its
-    notes (the request for them is the proxy's own, with the notes tool as the only tool and a
-    call of it required), up to SMALL_HOURS_TRIES times. Whether the answer IS that call is the
-    model server's part: llama.cpp's server holds the model to it; Ollama, as tried in version
-    0.40, passes the request on and holds the model to nothing. Where the model does not hand its
-    notes over, the tool's request goes on uncleared, the record says so, and the next request asks
-    again;
-  - a request for the notes that does not fit into the window (the model server turns it down for
-    want of room, or cuts the answer off where the window ends) is not a try: it goes again
-    smaller, at most twice. First with every result of a tool cut to 2,000 characters; then with
-    the session's first message, a line that says how many messages are left out, and the model's
-    last three answers with what came after each, their results cut to 600 characters. Where even
-    that does not fit, the memory is cleared without fresh notes: the message in the place of the
-    history holds the task and the notes of an earlier clear, if there are any, and says that the
-    newest work is in the files alone. The record says so;
-  - a request of the tool's that the model server turns down for want of room does not go back to
-    the tool while a clear can still help (there is more than one message to stand for): the notes
-    are asked for in the smaller forms above, the memory is cleared, with fresh notes or without
-    them, and the request goes on again in its cleared form; what comes then goes to the tool as it
-    comes. Any other refusal goes to the tool as the model server sent it;
-  - where a tool that asked for a streamed answer waits while the notes are written, it gets a
-    line every SMALL_HOURS_KEEPALIVE seconds that an event stream reads as a comment and passes
-    over; the head of the answer (200, an event stream) goes with the first, which comes only once
-    the tool has waited that long. A refusal after that goes to the tool as the stream's last
-    event, an error in the form that OpenAI's API and llama.cpp's server use mid-stream. A tool
-    that asked for an answer in one piece waits without such lines;
-  - where the tool streams and did not ask for the token count, the proxy asks for it, reads it,
-    and takes the piece that carries it and no answer out of the stream before it reaches the
-    tool; everything else goes on byte for byte;
-  - what the proxy knows of a session is written to a file of the session's own in
-    SMALL_HOURS_STATE after every request and every clear, whole or not at all, and read back at
-    the start, so that a restart finds every session's place and notes again. A file that has not
-    been used for 30 days is deleted at the start. A state file the proxy makes is readable by its
-    owner only (where the system has such rights);
-  - no result of a tool goes on to the model longer than SMALL_HOURS_RESULT_CHARS characters: a
-    longer one is cut, the same way at every request (so the model server reads nothing anew for
-    it), to its beginning and its end, with a line in between that says how much was left out and
-    a last line that says how to ask for the part that is needed. The tool keeps the whole result
-    in its own history; the request for the notes carries the cut one too;
-  - what is sent on after a clear is the tool's system text, one message of the proxy's, and
-    the tool's own messages from the place of the clear on, in their order and unchanged but for
-    that cut;
-  - where the tool has only changed the content of messages that were replaced (it empties old
-    results or drops old thinking, as OpenCode does to a long history), the place stays and
-    nothing is sent again; where the history itself is another from some message on (the tool
-    took messages back, or put others in their place), the place moves back to where the two part
-    (never into the middle of a call and its result); the record says which;
-  - a conversation that a clear cannot help (its first request fills the memory by itself, or it
-    is as full as the limit right after a clear) is left alone from then on, and the record says so;
-  - sessions are told apart by the text of their first message from the user, by a header that
-    names the session where the tool sends one (SMALL_HOURS_SESSION_HEADER), and, among sessions
-    that began with the same words, by the history each sent last: a request goes to the
-    conversation whose history it goes on from, and one that goes on from none is a session of its
-    own, while the others keep their notes and their place;
-  - a request other than a chat completion goes on to the model server only where SMALL_HOURS_PASS
-    lists its method and its path, the path compared whole and without its query (by default the
-    model list, and llama.cpp's /props and /health, each with GET); any other is answered with 404
-    and a message that names the setting, and the record says so;
-  - the record goes where SMALL_HOURS_LOG says, by default into a folder of the user's own outside
-    any project, and a record file the proxy makes is readable by its owner only (where the system
-    has such rights).
-What stays the model's: what it writes into the notes.
-
-Standard library only. It listens on loopback unless told otherwise, and talks to one address.
+Standard library only, Python 3.9 or later. It listens on loopback unless told otherwise, and talks
+to one address.
 
     small-hours                  installed as a package (pipx install small-hours)
-    python3 small_hours.py       or the file alone, without installing
+    python3 small_hours.py       or this file alone, without installing
 
-With --version it says its version, with --help the settings in short.
-
-Settings, from the environment:
-  SMALL_HOURS_UPSTREAM (127.0.0.1:8099)
-      host:port of the model server, plain HTTP
-  SMALL_HOURS_LIMIT
-      tokens (prompt + answer, as the model server reports them; for a request that has not gone
-      on yet, as reckoned from its size) from which the memory counts as full: about three quarters
-      of the window the model server really has. Not set: the proxy asks the model server for its
-      window once, at the start (llama.cpp's server says it at /props), and takes three quarters
-      of it; where the server does not say, the proxy does not start. There is no built-in number:
-      a limit above the real window means that the memory is never cleared, and nothing says so.
-  SMALL_HOURS_ADDR (127.0.0.1), SMALL_HOURS_PORT (8098)
-      where the proxy listens
-  SMALL_HOURS_PASS (GET /v1/models, GET /models, GET /props, GET /health)
-      the requests other than chat completions that go on to the model server, untouched: entries
-      split by commas, each a path with GET or POST before it (GET where none is given); * alone
-      for every GET and POST request; empty for none
-  SMALL_HOURS_LOG
-      the record: a line of JSON per request, request for notes, clear. It holds the model's notes
-      word for word, and with them whatever the model took from what it read. Not set:
-      small-hours.jsonl in the folder small-hours of $XDG_STATE_HOME (~/.local/state), on Windows
-      of %LOCALAPPDATA%
-  SMALL_HOURS_SESSION_HEADER (X-Small-Hours-Session)
-      the header that names a session, where the tool can be set to send one: requests with
-      different values never share a memory, whatever their first message (empty: no header is read)
-  SMALL_HOURS_TRIES (3)
-      how often the model may answer the request for its notes without them before the proxy goes
-      on uncleared (a request that does not fit is no try: see above)
-  SMALL_HOURS_RESULT_CHARS (12000)
-      the most characters of one result of a tool that go on to the model (0: no cap). 12,000
-      characters are about 3,500 tokens
-  SMALL_HOURS_STATE
-      the folder that holds a file of each session's state: its place, the notes, the counts, and
-      with them the session's first message and the notes word for word. Not set: the folder
-      small-hours-sessions beside the record. off: no state is kept, and a restart of the proxy
-      loses every session's place and notes
-  SMALL_HOURS_KEEPALIVE (10)
-      seconds between the lines that keep a waiting tool's streamed answer alive while the notes
-      are written (0: none)
-  SMALL_HOURS_TIMEOUT (1800)
-      seconds to wait for the model server
-  SMALL_HOURS_ALWAYS (0)
-      1: a clear at every request, whatever the count (for tests of the place only)
+The settings are environment variables. SETTINGS_HELP below, which --help prints, lists each with
+its default.
 """
 import argparse
+import datetime
 import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 import re
+import socket
 import socketserver
 import sys
 import threading
 import time
+import traceback
 
-__version__ = "0.3.0"
+try:
+    import fcntl            # the lock on the state folder (lock_state), on Linux and macOS
+except ImportError:
+    fcntl = None
+    import msvcrt           # the same on Windows
 
-ADDR = os.environ.get("SMALL_HOURS_ADDR", "127.0.0.1")
-PORT = int(os.environ.get("SMALL_HOURS_PORT", "8098"))
-UP_HOST, _, _up_port = os.environ.get("SMALL_HOURS_UPSTREAM", "127.0.0.1:8099").rpartition(":")
-UP_PORT = int(_up_port)
-_limit = os.environ.get("SMALL_HOURS_LIMIT", "").strip()
-LIMIT = int(_limit) if _limit else None    # None: taken from the model server's window at the start (server_window)
+__version__ = "0.4.0"
+
+# ---- the settings ---------------------------------------------------------------------------------
+# Read from the environment when the file is loaded. A value that cannot be read leaves its setting at
+# the default and puts a line in SETTING_ERRORS: main() prints every such line and does not start.
+SETTING_ERRORS = []
+
+
+def setting(name, default, read=None):
+    """The setting NAME: its DEFAULT where it is not set or empty; otherwise its value, made by READ
+    where one is given (READ raises ValueError with what the value must be)."""
+    text = os.environ.get(name, "").strip()
+    if not text:
+        return default
+    if read is None:
+        return text
+    try:
+        return read(text)
+    except ValueError as e:
+        SETTING_ERRORS.append("%s is %r: %s." % (name, text, e))
+        return default
+
+
+def whole(least, most=None):
+    """A reader of a whole number from LEAST (up to MOST)."""
+    def read(text):
+        try:
+            n = int(text)
+        except ValueError:
+            n = None
+        if n is None or n < least or (most is not None and n > most):
+            raise ValueError("it must be a whole number " + ("from %d to %d" % (least, most) if most is not None
+                                                             else "of %d or more" % least))
+        return n
+    return read
+
+
+def seconds(zero_allowed):
+    """A reader of a number of seconds: more than 0, or 0 as well where ZERO_ALLOWED."""
+    def read(text):
+        try:
+            n = float(text)
+        except ValueError:
+            n = None
+        if n is None or not math.isfinite(n) or n < 0 or (n == 0 and not zero_allowed):
+            raise ValueError("it must be a number of seconds, " + ("0 or more" if zero_allowed else "more than 0"))
+        return n
+    return read
+
+
+def flag(text):
+    """A reader of 0 or 1."""
+    if text not in ("0", "1"):
+        raise ValueError("it must be 0 or 1")
+    return text == "1"
+
+
+def upstream(text):
+    """(host, port) of the model server, from SMALL_HOURS_UPSTREAM: host:port. Small Hours talks plain
+    HTTP to it, so http:// before the address and a slash after it are taken off, and https:// is
+    refused. The agent's own path (such as /v1/chat/completions) is forwarded as it came, so a path in
+    the setting is refused too."""
+    if text.lower().startswith("https://"):
+        raise ValueError("Small Hours talks plain HTTP to the model server; give the server as host:port, "
+                         "for example 127.0.0.1:8080")
+    rest = text[len("http://"):] if text.lower().startswith("http://") else text
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    host, colon, port = rest.rpartition(":")
+    if (not colon or not host or not port.isdigit() or not 0 < int(port) < 65536 or "/" in rest
+            or any(c.isspace() for c in rest)):
+        raise ValueError("give the model server as host:port, for example 127.0.0.1:8080; the agent's own path "
+                         "(such as /v1/chat/completions) is forwarded as it came")
+    return host, int(port)
 
 
 def default_record():
@@ -199,14 +164,20 @@ def default_record():
     return os.path.join(base, "small-hours", "small-hours.jsonl")
 
 
-LOG_GIVEN = bool(os.environ.get("SMALL_HOURS_LOG"))
-LOG = os.environ.get("SMALL_HOURS_LOG") or default_record()
-SESSION_HEADER = os.environ.get("SMALL_HOURS_SESSION_HEADER", "X-Small-Hours-Session").strip()
-TRIES = max(1, int(os.environ.get("SMALL_HOURS_TRIES", "3")))
-TIMEOUT = int(os.environ.get("SMALL_HOURS_TIMEOUT", "1800"))
-ALWAYS = os.environ.get("SMALL_HOURS_ALWAYS", "0") == "1"
-RESULT_CHARS = max(0, int(os.environ.get("SMALL_HOURS_RESULT_CHARS", "12000")))
-KEEPALIVE = max(0.0, float(os.environ.get("SMALL_HOURS_KEEPALIVE", "10")))
+DEFAULT_UPSTREAM = "127.0.0.1:8080"     # where llama.cpp's llama-server listens unless it is told otherwise
+ADDR = setting("SMALL_HOURS_ADDR", "127.0.0.1")
+PORT = setting("SMALL_HOURS_PORT", 8098, whole(1, 65535))
+UP_HOST, UP_PORT = setting("SMALL_HOURS_UPSTREAM", upstream(DEFAULT_UPSTREAM), upstream)
+LIMIT = setting("SMALL_HOURS_LIMIT", None, whole(1))    # None: three quarters of the model server's window (main)
+_log = setting("SMALL_HOURS_LOG", "")
+LOG_GIVEN = bool(_log)
+LOG = _log or default_record()
+SESSION_HEADER = os.environ.get("SMALL_HOURS_SESSION_HEADER", "X-Small-Hours-Session").strip()   # empty: none is read
+TRIES = setting("SMALL_HOURS_TRIES", 3, whole(1))
+TIMEOUT = setting("SMALL_HOURS_TIMEOUT", 1800.0, seconds(False))
+ALWAYS = setting("SMALL_HOURS_ALWAYS", False, flag)
+RESULT_CHARS = setting("SMALL_HOURS_RESULT_CHARS", 12000, whole(0))
+KEEPALIVE = setting("SMALL_HOURS_KEEPALIVE", 10.0, seconds(True))
 
 
 def default_state():
@@ -214,7 +185,7 @@ def default_state():
     return os.path.join(os.path.dirname(os.path.abspath(LOG)), "small-hours-sessions")
 
 
-_state = os.environ.get("SMALL_HOURS_STATE", "").strip()
+_state = setting("SMALL_HOURS_STATE", "")
 STATE = None if _state.lower() == "off" else (_state or default_state())    # None: no state is kept
 STATE_FORMAT = 1                        # the shape of a state file; a file of another shape is not read
 STATE_DAYS = 30                         # a session not used for this many days is deleted at the start
@@ -256,9 +227,38 @@ def pass_shown(passes):
 
 
 try:
-    PASS, PASS_ERROR = pass_list(os.environ.get("SMALL_HOURS_PASS", DEFAULT_PASS)), None
+    PASS = pass_list(os.environ.get("SMALL_HOURS_PASS", DEFAULT_PASS))
 except ValueError as e:
-    PASS, PASS_ERROR = frozenset(), str(e)
+    PASS = frozenset()
+    SETTING_ERRORS.append("SMALL_HOURS_PASS has an entry it cannot read: %r. Each entry is a path that begins with /, "
+                          "with GET or POST before it (GET where none is given), and entries are split by commas; * alone "
+                          "lets every GET and POST request through." % str(e))
+
+# What --help prints after its usage line: every setting, with its default in brackets.
+SETTINGS_HELP = """\
+settings, from the environment (the default in brackets):
+  SMALL_HOURS_UPSTREAM        the model server, host:port, plain HTTP [127.0.0.1:8080]
+  SMALL_HOURS_LIMIT           tokens at which a session's context counts as full [three quarters
+                              of the context window the model server reports at /props]
+  SMALL_HOURS_ADDR            the address Small Hours listens on [127.0.0.1]
+  SMALL_HOURS_PORT            the port it listens on [8098]
+  SMALL_HOURS_PASS            requests other than chat completions that are forwarded unchanged;
+                              * for every GET and POST, empty for none
+                              [GET /v1/models, GET /models, GET /props, GET /health]
+  SMALL_HOURS_LOG             the record [small-hours/small-hours.jsonl under $XDG_STATE_HOME
+                              or ~/.local/state; on Windows under %LOCALAPPDATA%]
+  SMALL_HOURS_STATE           the folder that holds each session's state; off for none
+                              [small-hours-sessions, beside the record]
+  SMALL_HOURS_SESSION_HEADER  the request header that names a session; empty for none
+                              [X-Small-Hours-Session]
+  SMALL_HOURS_TRIES           attempts to obtain the notes [3]
+  SMALL_HOURS_RESULT_CHARS    the most characters of one tool result that are forwarded; 0 for
+                              no cap [12000]
+  SMALL_HOURS_KEEPALIVE       seconds between keep-alive lines to an agent whose streamed response
+                              waits for the notes; 0 for none [10]
+  SMALL_HOURS_TIMEOUT         seconds to wait for the model server [1800]
+  SMALL_HOURS_ALWAYS          1: a clear at every request, for tests only [0]
+README.md and USING-SMALL-HOURS.md describe each."""
 
 
 def passes(method, path):
@@ -268,6 +268,13 @@ def passes(method, path):
 
 MAX_BODY = 256 * 1024 * 1024            # a tool's whole history comes with every request
 KEEP_SAME = 16                          # the most conversations kept that began with the same first message
+KEEP_MOST = 256                         # the most conversations kept in all; the one used longest ago goes first
+READ_TIMEOUT = 300                      # seconds an agent's connection may stay silent while its request is read
+
+# What of the agent's request stays out of the request for the notes: its limits on the length of an
+# answer and its stop sequences are made for its own answers. The notes may need more room than they
+# allow, and an answer cut off by them would be taken for one cut off where the window ends.
+NOT_FOR_NOTES = ("max_tokens", "max_completion_tokens", "n_predict", "stop")
 
 # The notes tool, word for word as the method was measured with it. Its name and parameters are
 # what a gateway that lets through only the tools it knows would know it by.
@@ -339,9 +346,11 @@ clock = [0]         # counts the requests, so that the one used longest ago can 
 
 
 def log(obj):
-    """One line of the record. A record file the proxy makes is readable by its owner only (mode
-    0600, where the system has such rights): it holds the model's notes word for word."""
-    line = (json.dumps({"t": time.strftime("%H:%M:%S"), **obj}) + "\n").encode("utf-8")
+    """One line of the record, with the time (ISO 8601: the date, the time to the second and the offset
+    from UTC). A record file the proxy makes is readable by its owner only (mode 0600, where the system
+    has such rights): it holds the model's notes word for word."""
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    line = (json.dumps({"t": now, **obj}) + "\n").encode("utf-8")
     with log_lock:
         fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         try:
@@ -515,6 +524,7 @@ class Conversation:
         self.clears = 0
         self.requests = 0
         self.capped = set()         # the results of tools that the record names as cut already
+        self.gone = False           # taken out of the table (drop): its state is no longer written
 
     def forget(self):
         self.ids, self.bones, self.handoff, self.notes, self.next, self.noted, self.full = [], [], None, "", "", 0, False
@@ -561,10 +571,25 @@ def conversation_for(rest, tag=""):
         clock[0] += 1
         best.seen, best.used = now, clock[0]
         if len(same) > KEEP_SAME:
-            gone = min(same, key=lambda c: c.used)          # never this one: it was used last
-            same.remove(gone)
-            drop_state(gone)
+            drop(min(same, key=lambda c: c.used))           # never this one: it was used last
+        if sum(len(s) for s in table.values()) > KEEP_MOST:
+            drop(min((c for s in table.values() for c in s), key=lambda c: c.used))
         return best
+
+
+def drop(conv):
+    """Takes a conversation out of the table, and deletes its state file: the table keeps KEEP_SAME of the
+    conversations that began with the same first message and KEEP_MOST in all, and this one was used
+    longest ago. Its session, should it come again, starts afresh. (The caller holds table_lock, or
+    nothing else runs yet.)"""
+    same = table.get(conv.table_key, [])
+    if conv in same:
+        same.remove(conv)
+    if not same:
+        table.pop(conv.table_key, None)
+        made.pop(conv.table_key, None)      # none is left under its name, and no file of one either
+    conv.gone = True
+    drop_state(conv)
 
 
 # ---- each session's state, in a file of its own ---------------------------------------------------
@@ -586,7 +611,7 @@ def save(conv):
     """Writes a conversation's state to its file, whole, in the place of the one before: the new file is
     written under another name and then takes the old one's, so that a file is never found half written.
     A file the proxy makes is readable by its owner only (where the system has such rights)."""
-    if STATE is None:
+    if STATE is None or conv.gone:
         return
     obj = {"format": STATE_FORMAT, "version": __version__, "key": conv.key, "table_key": conv.table_key,
            "made": made.get(conv.table_key, 1), "capped": sorted(conv.capped)}
@@ -649,8 +674,8 @@ def load_state():
     """Reads the sessions kept in SMALL_HOURS_STATE back into the table, at the start. A file that has
     not been used for STATE_DAYS days is deleted, and so is a piece of one whose writing never ended (the
     proxy was stopped while it wrote); a file that cannot be read is left where it is, and the record names
-    it. Of the sessions that began with the same first message, the KEEP_SAME used last are kept, as
-    while it runs. (sessions restored, files deleted)."""
+    it. Of the sessions that began with the same first message, the KEEP_SAME used last are kept, and of
+    all, the KEEP_MOST used last, as while it runs. (sessions restored, files deleted)."""
     restored, deleted, now = 0, 0, time.time()
     for name in sorted(os.listdir(STATE)):
         path = os.path.join(STATE, name)
@@ -678,15 +703,39 @@ def load_state():
         made[conv.table_key] = max(made.get(conv.table_key, 0), made_before)
         clock[0] = max(clock[0], conv.used)
         restored += 1
-    for same in table.values():
-        if len(same) > KEEP_SAME:
-            same.sort(key=lambda c: c.used)
-            for conv in same[:-KEEP_SAME]:
-                drop_state(conv)
-                restored -= 1
-                deleted += 1
-            del same[:-KEEP_SAME]
+    for same in list(table.values()):
+        for conv in sorted(same, key=lambda c: c.used)[:-KEEP_SAME]:
+            drop(conv)
+            restored -= 1
+            deleted += 1
+    everyone = sorted((c for same in table.values() for c in same), key=lambda c: c.used)
+    for conv in everyone[:max(0, len(everyone) - KEEP_MOST)]:
+        drop(conv)
+        restored -= 1
+        deleted += 1
     return restored, deleted
+
+
+def lock_state(wait=3.0):
+    """Holds the state folder for this process alone: a second Small Hours that kept its sessions there
+    would write over this one's files and read them as its own. The lock goes when the process ends,
+    however it ends; as the system may take a moment to free it, a lock that is held is tried again for
+    WAIT seconds (a restart right after a stop). OSError where another process holds it all that time
+    (or the folder cannot be locked)."""
+    fd = os.open(os.path.join(STATE, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    until = time.time() + wait
+    while True:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return fd   # kept open while the process lives: closing it would end the lock
+        except OSError:
+            if time.time() >= until:
+                os.close(fd)
+                raise
+            time.sleep(0.2)
 
 
 def place(conv, rest):
@@ -884,15 +933,31 @@ class Answer:
         self.buf = b""
 
     def take(self, obj):
+        """Reads one piece of an answer. A part of an odd shape (a choice, a call or a function that is no
+        object, an index that is no number) is passed over: the answer goes to the tool as it came all
+        the same."""
         if not isinstance(obj, dict):
             return
         if isinstance(obj.get("usage"), dict):
             self.usage = obj["usage"]
-        for choice in obj.get("choices") or []:
-            part = choice.get("delta") or choice.get("message") or {}
-            for call in part.get("tool_calls") or []:
-                slot = self.calls.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
-                fn = call.get("function") or {}
+        choices = obj.get("choices")
+        for choice in choices if isinstance(choices, list) else []:
+            if not isinstance(choice, dict):
+                continue
+            part = choice.get("delta") or choice.get("message")
+            calls = part.get("tool_calls") if isinstance(part, dict) else None
+            for call in calls if isinstance(calls, list) else []:
+                if not isinstance(call, dict):
+                    continue
+                index = call.get("index", 0)
+                if isinstance(index, bool) or not isinstance(index, int):
+                    try:
+                        index = int(index)
+                    except (TypeError, ValueError):
+                        index = 0
+                slot = self.calls.setdefault(index, {"name": "", "arguments": ""})
+                fn = call.get("function")
+                fn = fn if isinstance(fn, dict) else {}
                 if isinstance(fn.get("name"), str) and fn["name"]:
                     slot["name"] = fn["name"]
                 if isinstance(fn.get("arguments"), str):
@@ -900,16 +965,20 @@ class Answer:
             if choice.get("finish_reason"):
                 self.finish = choice["finish_reason"]
 
+    @staticmethod
+    def count(value):
+        """A count of tokens as the model server gave it, or None where it gave none that is a number."""
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
     def tokens(self):
+        """What the request and its answer took together; None where no count came."""
         u = self.usage or {}
-        if isinstance(u.get("prompt_tokens"), int):
-            return u["prompt_tokens"] + int(u.get("completion_tokens") or 0)
-        return None
+        prompt = self.count(u.get("prompt_tokens"))
+        return None if prompt is None else prompt + (self.count(u.get("completion_tokens")) or 0)
 
     def prompt(self):
         """What the request alone took, without the answer to it; None where no count came."""
-        u = self.usage or {}
-        return u["prompt_tokens"] if isinstance(u.get("prompt_tokens"), int) else None
+        return self.count((self.usage or {}).get("prompt_tokens"))
 
 
 class UsageFilter:
@@ -979,6 +1048,26 @@ class Refuse(Exception):
         self.code, self.message = code, message
 
 
+class AgentGone(Exception):
+    """The agent's connection broke while its answer was written to it: the agent hung up (it gave up, or
+    it was stopped) before the answer was whole. Not a fault of the model server's."""
+
+
+def shape_problem(req):
+    """What makes a chat request one that the proxy cannot manage, in a few words; None where it can.
+    Such a request goes on to the model server as it came, and the server says what is wrong with it."""
+    if not isinstance(req, dict):
+        return "the body is no JSON object"
+    if not isinstance(req.get("messages"), list):
+        return "its messages are no list"
+    if not all(isinstance(m, dict) for m in req["messages"]):
+        return "a message is no object"
+    for name in ("stream_options", "chat_template_kwargs"):
+        if req.get(name) is not None and not isinstance(req[name], dict):
+            return "its %s is no object" % name
+    return None
+
+
 # What keeps a waiting tool's streamed answer alive: a comment, in an event stream's terms, which a
 # reader of the stream passes over.
 KEEPALIVE_LINE = b": small-hours: the answer follows\n\n"
@@ -1023,11 +1112,47 @@ class KeepAlive(threading.Thread):
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "small-hours/" + __version__
+    timeout = READ_TIMEOUT  # a connection that stays silent this long while its request is read is closed
     keepalive = None        # this request's keep-alive lines, once they were started (KeepAlive)
     head_sent = False       # the head of a streamed answer went to the tool before the model server's answer came
+    relayed = None          # the type of the model server's answer, once its head went to the tool (call)
 
     def log_message(self, fmt, *args):
         pass
+
+    def read_done(self):
+        """The request is read: from here on the connection has no time limit, as READ_TIMEOUT is for
+        reading a request alone. (A socket with a time limit waits for room before every write, and on
+        Windows Subsystem for Linux 1 that wait can fail to end, holding the answer for the whole limit.)"""
+        self.connection.settimeout(None)
+
+    def send_error(self, code, message=None, explain=None):
+        """http.server's own answers: to a request it cannot read, or with a method this server does not have."""
+        self.read_done()
+        http.server.BaseHTTPRequestHandler.send_error(self, code, message, explain)
+
+    def to_agent(self, data):
+        """Writes a piece of an answer to the agent. AgentGone where its connection broke."""
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError as e:
+            raise AgentGone(type(e).__name__)
+
+    def head_to_agent(self, status, kind, length=None):
+        """Writes the head of an answer to the agent. AgentGone where its connection broke."""
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            if length is None:
+                self.send_header("Cache-Control", "no-cache")
+            else:
+                self.send_header("Content-Length", str(length))
+            self.send_header("Connection", "close")
+            self.end_headers()
+        except OSError as e:
+            raise AgentGone(type(e).__name__)
+        self.close_connection = True
 
     def wait_aloud(self, stream):
         """Starts the keep-alive lines, where the tool asked for a streamed answer and they are not switched off."""
@@ -1060,29 +1185,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def send_json(self, code, obj):
+        """An answer of the proxy's own (a refusal, or an error), as JSON; as the stream's last event where
+        the head of a streamed answer went to the tool already. Where the head of the model server's answer
+        went to the tool, and maybe part of the answer, nothing can be put in front of it: a stream ends with
+        the error as its last event, and another answer ends where it broke off. Where the agent hung up,
+        nothing."""
         self.quiet()
-        if self.head_sent:
+        if self.head_sent or (self.relayed is not None and "text/event-stream" in self.relayed):
             self.send_event_error(code, json.dumps(obj).encode())
             return
+        if self.relayed is not None:
+            self.close_connection = True
+            return
         body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
-        self.close_connection = True
+        try:
+            self.head_to_agent(code, "application/json", len(body))
+            self.to_agent(body)
+        except AgentGone:
+            self.close_connection = True
 
     def read_body(self):
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             data = b""
             while True:
-                size = int(self.rfile.readline(64).split(b";")[0].strip() or b"0", 16)
+                try:
+                    size = int(self.rfile.readline(64).split(b";")[0].strip() or b"0", 16)
+                except ValueError:
+                    size = -1
+                if size < 0:
+                    raise Refuse(400, "the request's chunked body cannot be read")
                 if size == 0:
                     while self.rfile.readline(1024).strip():
                         pass
                     return data
-                if size < 0 or len(data) + size > MAX_BODY:
+                if len(data) + size > MAX_BODY:
                     raise Refuse(413, "request too large")
                 data += self.rfile.read(size)
                 self.rfile.readline(8)
@@ -1120,12 +1256,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if relay:
                 self.quiet()
                 if not self.head_sent:
-                    self.send_response(resp.status)
-                    self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.close_connection = True
+                    self.relayed = resp.getheader("Content-Type") or "application/json"
+                    self.head_to_agent(resp.status, self.relayed)
                 elif resp.status != 200:
                     body = resp.read(KEPT_MOST)
                     answer.bytes, answer.error = len(body), error_text(body)
@@ -1138,15 +1270,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if relay:
                     out = usage.feed(chunk) if usage else chunk
                     if out:
-                        self.wfile.write(out)
-                        self.wfile.flush()
+                        self.to_agent(out)
                 answer.feed(chunk, stream)
             if usage:
                 out = usage.end()
                 if out:
-                    self.wfile.write(out)
-                    self.wfile.flush()
+                    self.to_agent(out)
                 answer.dropped = usage.dropped
+            if resp.length:
+                # the answer ended before the length the model server named for it: it broke off
+                raise http.client.IncompleteRead(b"", resp.length)
             answer.end(stream)
             return answer
         finally:
@@ -1160,18 +1293,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             answer.error = error_text(answer.kept)
             self.send_event_error(answer.status, answer.kept)
             return
-        self.send_response(answer.status)
-        self.send_header("Content-Type", answer.kept_type or "application/json")
-        self.send_header("Content-Length", str(len(answer.kept)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(answer.kept)
-        self.close_connection = True
+        self.head_to_agent(answer.status, answer.kept_type or "application/json", len(answer.kept))
+        self.to_agent(answer.kept)
 
     def pass_on(self, method, raw):
         """A request that is no chat request, where SMALL_HOURS_PASS lets it through; and a request to
-        the chat path that is not a chat request (the model server says what is wrong with it): to the
-        model server and back, untouched."""
+        the chat path that the proxy does not manage (shape_problem; the model server says what is wrong
+        with it): to the model server and back, untouched."""
         conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=TIMEOUT)
         try:
             headers = {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "accept", "authorization")}
@@ -1179,18 +1307,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 headers["Content-Length"] = str(len(raw))
             conn.request(method, self.path, body=raw, headers=headers)
             resp = conn.getresponse()
-            body = resp.read()
-            self.send_response(resp.status)
-            self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.close_connection = True
+            status, kind, body = resp.status, resp.getheader("Content-Type") or "application/json", resp.read()
         except (OSError, http.client.HTTPException) as e:
             self.send_json(502, {"error": {"message": "Small Hours: the model server did not answer (%s)" % type(e).__name__}})
+            return
         finally:
             conn.close()
+        try:
+            self.head_to_agent(status, kind, len(body))
+            self.to_agent(body)
+        except AgentGone:
+            self.close_connection = True        # the agent hung up: nothing is left to do for it
 
     def not_passed_on(self, method):
         """A request that SMALL_HOURS_PASS does not let through: 404, as for a path the model server does
@@ -1204,18 +1331,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "type": "not_passed_on", "code": 404}})
 
     def do_GET(self):
+        self.read_done()
         if passes("GET", self.path):
             self.pass_on("GET", None)
         else:
             self.not_passed_on("GET")
 
     def do_POST(self):
-        self.keepalive, self.head_sent = None, False
+        self.keepalive, self.head_sent, self.relayed = None, False, None
         try:
             raw = self.read_body()
         except Refuse as e:
+            self.read_done()
             self.send_json(e.code, {"error": {"message": "Small Hours: " + e.message}})
             return
+        self.read_done()
         if self.path.split("?", 1)[0].rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
             if passes("POST", self.path):
                 self.pass_on("POST", raw)
@@ -1226,23 +1356,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads(raw)
         except ValueError:
             req = None
-        if not isinstance(req, dict) or not isinstance(req.get("messages"), list):
+        odd = shape_problem(req)
+        if odd:
+            log({"event": "not managed", "why": odd})
             self.pass_on("POST", raw)           # not the proxy's to judge: the model server says what is wrong with it
             return
         system, rest = split(req["messages"])
         conv = conversation_for(rest, (self.headers.get(SESSION_HEADER) or "").strip() if SESSION_HEADER else "")
         if conv is None:
+            log({"event": "not managed", "why": "it holds no message of the user's"})
             self.pass_on("POST", raw)
             return
         with conv.lock:
             try:
                 self.serve(conv, req, raw, system, rest)
+            except AgentGone as e:
+                log({"event": "agent gone", "conv": conv.key, "n": conv.requests, "why": str(e)})
             except (OSError, http.client.HTTPException) as e:
-                log({"event": "broken", "conv": conv.key, "why": type(e).__name__})
-                try:
-                    self.send_json(502, {"error": {"message": "Small Hours: the model server did not answer (%s)" % type(e).__name__}})
-                except OSError:
-                    pass
+                log({"event": "broken", "conv": conv.key, "n": conv.requests, "why": type(e).__name__})
+                self.send_json(502, {"error": {"message": "Small Hours: the model server did not answer (%s)" % type(e).__name__}})
+            except Exception as e:
+                # a fault of the proxy's own: the record names it, the traceback goes to the console, and
+                # the agent gets an error in the place of a dropped connection
+                log({"event": "error", "conv": conv.key, "n": conv.requests, "why": "%s: %s" % (type(e).__name__, " ".join(str(e).split())[:300])})
+                traceback.print_exc()
+                self.send_json(500, {"error": {"message": "Small Hours: an error of its own (%s); its record has a line "
+                                                          "on it" % type(e).__name__}})
             finally:
                 self.quiet()
                 save(conv)
@@ -1253,8 +1392,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         (the model server turns it down for want of room, or cuts the answer off where the window ends) is
         no try: it goes again in the next smaller form, while there is one. With a level, the forms below
         it are known not to fit, and it starts with the first form that is smaller than they are.
-        ((notes, next) or None, and whether it was the window that stood in the way at the end)."""
-        body = dict(req)
+        ((notes, next) or None, and whether it was the window that stood in the way at the end). The agent's
+        own limits on an answer's length and its stop sequences stay out of it (NOT_FOR_NOTES): the notes
+        may take the room the window has."""
+        body = {k: v for k, v in req.items() if k not in NOT_FOR_NOTES}
         body["tools"] = [NOTES_TOOL]
         body["tool_choice"] = "required"
         body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
@@ -1427,8 +1568,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """One thread for each connection. A restart can take the port again at once: on Linux and macOS by
+    SO_REUSEADDR. On Windows that option would let a second program that sets it too take the same port
+    beside this one, and the agent's requests would go to either; there the port is this process's alone
+    (SO_EXCLUSIVEADDRUSE), and a restart takes it at once all the same."""
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if os.name == "nt" and exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        http.server.HTTPServer.server_bind(self)
 
 
 def server_window():
@@ -1453,17 +1604,15 @@ def main():
     until it is stopped."""
     global LIMIT                # where it is not set, it is taken from the model server's window here
     parser = argparse.ArgumentParser(
-        description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server that keeps one "
-                    "agent job going past the model's context window." % __version__,
-        epilog="Settings are environment variables: SMALL_HOURS_UPSTREAM (the model server, host:port), SMALL_HOURS_LIMIT, "
-               "SMALL_HOURS_ADDR, SMALL_HOURS_PORT, SMALL_HOURS_PASS, SMALL_HOURS_LOG, SMALL_HOURS_STATE, SMALL_HOURS_SESSION_HEADER, "
-               "SMALL_HOURS_TRIES, SMALL_HOURS_RESULT_CHARS, SMALL_HOURS_KEEPALIVE, SMALL_HOURS_TIMEOUT, SMALL_HOURS_ALWAYS. The head "
-               "of this file and the README say what each does.")
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server\n"
+                    "that keeps one agent job going past the model's context window." % __version__,
+        epilog=SETTINGS_HELP)
     parser.add_argument("--version", action="version", version="small-hours " + __version__)
     parser.parse_args()
-    if PASS_ERROR is not None:
-        print("Small Hours: SMALL_HOURS_PASS has an entry it cannot read: %r. Each entry is a path that begins with /, with GET or" % PASS_ERROR, file=sys.stderr)
-        print("POST before it (GET where none is given), and entries are split by commas; * alone lets every GET and POST request through.", file=sys.stderr)
+    if SETTING_ERRORS:
+        for line in SETTING_ERRORS:
+            print("Small Hours: " + line, file=sys.stderr)
         sys.exit(2)
     limit_from = "SMALL_HOURS_LIMIT"
     if LIMIT is None:
@@ -1478,23 +1627,47 @@ def main():
     try:
         if not LOG_GIVEN:
             os.makedirs(os.path.dirname(LOG), mode=0o700, exist_ok=True)     # the folder is the user's alone
-        log({"event": "start", "version": __version__, "addr": ADDR, "port": PORT, "upstream": "%s:%d" % (UP_HOST, UP_PORT), "limit": LIMIT,
-             "limit_from": limit_from, "tries": TRIES, "always": ALWAYS, "result_chars": RESULT_CHARS, "session_header": SESSION_HEADER,
-             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE})
+        # that the record can be written, before anything else is made (the state's folder lies beside it)
+        os.close(os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600))
     except OSError as e:
         print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
         sys.exit(2)
-    kept = "sessions not kept (SMALL_HOURS_STATE is off)"
     if STATE is not None:
         try:
             os.makedirs(STATE, mode=0o700, exist_ok=True)         # the folder is the user's alone
             probe = os.path.join(STATE, "probe.%d.part" % os.getpid())
             os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
             os.remove(probe)
-            restored, deleted = load_state()
         except OSError as e:
             print("Small Hours: the sessions' state cannot be kept in %s (%s). Set SMALL_HOURS_STATE to a folder it can write, "
                   "or to off." % (STATE, e.strerror or e), file=sys.stderr)
+            sys.exit(2)
+        try:
+            lock_state()            # held until the process ends
+        except OSError:
+            print("Small Hours: another Small Hours keeps its sessions in %s. Give each one its own SMALL_HOURS_LOG (its sessions "
+                  "are kept beside its record), or its own SMALL_HOURS_STATE." % STATE, file=sys.stderr)
+            sys.exit(2)
+    try:
+        server = Server((ADDR, PORT), Handler)
+    except OSError as e:
+        print("Small Hours: it cannot listen on %s:%d (%s). Another program may have the port: set SMALL_HOURS_PORT to a free one."
+              % (ADDR, PORT, e.strerror or e), file=sys.stderr)
+        sys.exit(2)
+    try:
+        log({"event": "start", "version": __version__, "addr": ADDR, "port": PORT, "upstream": "%s:%d" % (UP_HOST, UP_PORT), "limit": LIMIT,
+             "limit_from": limit_from, "tries": TRIES, "always": ALWAYS, "result_chars": RESULT_CHARS, "session_header": SESSION_HEADER,
+             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE, "timeout": TIMEOUT})
+    except OSError as e:
+        print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
+        sys.exit(2)
+    kept = "sessions not kept (SMALL_HOURS_STATE is off)"
+    if STATE is not None:
+        try:
+            restored, deleted = load_state()
+        except OSError as e:
+            print("Small Hours: the sessions' state cannot be read from %s (%s). Set SMALL_HOURS_STATE to a folder it can read "
+                  "and write, or to off." % (STATE, e.strerror or e), file=sys.stderr)
             sys.exit(2)
         log({"event": "state", "folder": STATE, "restored": restored, "deleted": deleted})
         kept = "sessions kept in %s (%d restored)" % (STATE, restored)
@@ -1502,7 +1675,7 @@ def main():
           "passed on besides chat completions: %s, record %s, %s"
           % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept), flush=True)
     try:
-        Server((ADDR, PORT), Handler).serve_forever()
+        server.serve_forever()
     except KeyboardInterrupt:
         sys.exit(0)
 

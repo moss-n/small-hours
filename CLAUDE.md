@@ -8,12 +8,16 @@ OpenAI-compatible model server. README.md says what it does, USING-SMALL-HOURS.m
 - **Everything in this repository is public.** Code, comments, documentation, tests, commit
   messages and tags are read by strangers. Write them for a user of the program: what it does, what
   changed and why it matters to them. Never mention a particular machine, network, deployment or
-  run, or anyone's private details.
+  run, or anyone's private details. The one exception is the configuration Small Hours was tested
+  in (the README's "Tested configuration" and USING-SMALL-HOURS.md, section 6): plain lines on the
+  hardware, versions and settings, and what the runs showed; no tables of runs.
 - **Standard library only, Python 3.9 or later.** No third-party imports in `small_hours.py`,
   `small_hours_try.py` or the tests.
-- **Behaviour and documentation move together.** The head of `small_hours.py`, README.md and
-  USING-SMALL-HOURS.md describe what the code does. A change of behaviour updates all three, and
-  CHANGELOG.md under the next version's heading.
+- **Behaviour and documentation move together.** README.md and USING-SMALL-HOURS.md describe what
+  the code does; the head of `small_hours.py` summarizes it, and `SETTINGS_HELP` (what `--help`
+  prints) lists every setting with its default. A change of behaviour updates each of these that it
+  touches, and CHANGELOG.md under the next version's heading. A test holds the settings the code
+  reads to `--help` and to both pages.
 - **The texts the model reads are part of the method:** `NOTES_TOOL`, `NOTES_ASK`, `NOTES_FIRST`, the
   message that takes the history's place, and the markers of a cut result. Change them only on
   purpose, and say so in the changelog.

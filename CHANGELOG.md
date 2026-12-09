@@ -3,6 +3,54 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.4.0 (2026-12-08)
+
+- **The notes are no longer cut short by the agent's own limits.** The request for the notes carried
+  the agent's `max_tokens` (and `max_completion_tokens`, `n_predict`) and its stop sequences. An
+  agent that limits its responses to fewer tokens than the notes need had its notes cut off, and
+  Small Hours took that for a window too small for them: it asked again in smaller forms and could
+  end up clearing without new notes. These fields are now left out of the request for the notes.
+- **The default model server is `127.0.0.1:8080`**, where llama.cpp's server listens unless told
+  otherwise (it was `127.0.0.1:8099`). Set `SMALL_HOURS_UPSTREAM` if you relied on the old default.
+- **Settings are checked at startup.** A value Small Hours cannot read (a port out of range, a limit
+  that is not a number, a negative cap, `https://` or a path in `SMALL_HOURS_UPSTREAM`) stops it
+  with one line per setting that says what the value must be, instead of a traceback or a silent
+  fallback. `http://` before the model server's address and a slash after it are now accepted. An
+  empty value leaves a setting at its default; before, an empty `SMALL_HOURS_ADDR` made Small Hours
+  listen on every address. `--help` lists every setting with its default.
+- **One Small Hours per state folder.** The state folder is locked while Small Hours runs. A second
+  one with the same record, or the same `SMALL_HOURS_STATE`, exits at startup instead of
+  overwriting the first one's session files.
+- **The port is Small Hours' own on Windows.** Small Hours no longer sets `SO_REUSEADDR` on
+  Windows, where it let a second program that sets it too listen on the same port and receive some
+  of the agent's requests; it holds the port exclusively instead. A second Small Hours on a port in
+  use exits with a message that names `SMALL_HOURS_PORT`. A restart can still take the port at once.
+- **Broken connections.** When the model server breaks off a response that is already on its way to
+  the agent, a stream now ends with an error event and another response ends where it broke off;
+  before, the head of a 502 response was written into the middle of the response. A response shorter
+  than the length the model server announced now counts as broken. When the agent hangs up, the
+  record says `agent gone` instead of `broken`, and Small Hours stops reading the model server's
+  response. A connection that stays silent for five minutes while its request is read is closed.
+- **Unexpected requests and responses no longer drop the connection.** A chat request whose
+  `stream_options` or `chat_template_kwargs` is not an object, or one of whose messages is not an
+  object, is forwarded unchanged, with a `not managed` line in the record; a chunked request body
+  that cannot be read gets a 400; parts of a response of an unexpected shape are skipped where Small
+  Hours reads them. A fault of Small Hours' own gives the agent a 500 with a message, a line in the
+  record (`error`) and a traceback on the console.
+- **At most 256 sessions are kept**, in memory and in the state folder; the one used longest ago goes
+  first. Before, a long-running Small Hours kept every session it had seen.
+- **The record's time includes the date and the offset from UTC** (ISO 8601, such as
+  `2026-12-08T18:57:13-05:00`); it was the time of day alone. The record has three new events,
+  `agent gone`, `error` and `not managed`, and the `start` event names `timeout`. Tools that read the
+  record may need to follow.
+- `small-hours-try` says at once when Small Hours does not start, with what Small Hours printed.
+- The tests no longer read the user's `SMALL_HOURS_*` settings, and leave no temporary folders behind
+  when every check passes.
+- USING-SMALL-HOURS.md is rewritten in the README's terms and gives the settings for the agents'
+  timeouts. The README says how Small Hours behaves under Windows Subsystem for Linux 1. The head of
+  `small_hours.py` is now a summary.
+- The texts the model reads are unchanged.
+
 ## 0.3.0 (2026-12-08)
 
 - **Installable as a package.** `pipx install small-hours` (or `uv tool install small-hours`)
@@ -38,7 +86,7 @@ before 1.0.0, a minor version may change a setting or a behaviour.
 
 ## 0.1.0 (2026-12-08)
 
-First public release.
+First release.
 
 - A proxy between a coding agent and an OpenAI-compatible model server (Chat Completions API) that
   keeps one agent job going past the model's context window. At a set token limit it has the model
