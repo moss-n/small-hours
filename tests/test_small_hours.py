@@ -643,13 +643,48 @@ def window_server(window):
     return server, asked
 
 
-def start_of(window, limit, more=None, record_at=None, args=()):
+def router_server(models):
+    """A model server like llama.cpp's in router mode: /props answers for the router itself, with no
+    window, and /v1/models lists each of MODELS (a name and its window, or None where it is not loaded)
+    with the context it was trained for, and the window it runs with only where it is loaded. It keeps
+    what it was asked."""
+    asked = []
+
+    class Router(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            body = None
+            if self.path == "/props":
+                body = {"role": "router", "max_instances": 1, "model_path": "none",
+                        "default_generation_settings": {"params": None, "n_ctx": 0}}
+            elif self.path == "/v1/models":
+                body = {"object": "list", "data": [
+                    {"id": n, "aliases": [], "object": "model", "context_length": 262144,
+                     "status": {"value": "unloaded" if w is None else "loaded"},
+                     **({} if w is None else {"meta": {"n_ctx": w, "n_ctx_train": 262144}})} for n, w in models.items()]}
+            raw = json.dumps(body if body is not None else {"error": "not here"}).encode()
+            self.send_response(200 if body is not None else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Router)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, asked
+
+
+def start_of(window, limit, more=None, record_at=None, args=(), serve=None):
     """Starts the proxy in front of such a server, with SMALL_HOURS_LIMIT set or not, in a folder of its own.
     With `more`, settings beside those (a value of None takes a setting away); with `record_at`, the
-    record is looked for there; `args` go on its command line. (the record's start line or None, the
-    proxy's exit code or None, what it printed, what the server was asked)."""
+    record is looked for there; `args` go on its command line; with `serve`, the server is made by it
+    from WINDOW (router_server), not by window_server. (the record's start line or None, the proxy's
+    exit code or None, what it printed, what the server was asked)."""
     work = tempfile.mkdtemp(prefix="small-hours-limit-")
-    server, asked = window_server(window)
+    server, asked = (serve or window_server)(window)
     port = free_port()
     env = {k: v for k, v in os.environ.items() if k != "SMALL_HOURS_LIMIT"}
     env.update({"SMALL_HOURS_PORT": str(port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % server.server_address[1], "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl")})
@@ -699,6 +734,27 @@ check("... it asked where llama.cpp, Ollama, LM Studio and vLLM report a window,
       "Studio report it only for a model that is loaded",
       asked == ["/props", "/api/ps", "/api/v1/models", "/v1/models"] and "only for a model that is loaded" in printed, (asked, printed[:400]))
 
+# llama.cpp's server in router mode (several models, each started when a request names it): /props answers for
+# the router itself, with no window, and /v1/models gives the window only of a model that is loaded.
+start, code, printed, asked = start_of({"m": None, "big": None}, None, serve=router_server)
+check("in front of llama.cpp's server in router mode, with no model loaded and no SMALL_HOURS_LIMIT, the proxy starts all the same "
+      "with no limit yet (each model's is taken once it has answered), and it asked /props and /v1/models alone",
+      start is not None and code is None and start.get("limit") is None and "router" in str(start.get("limit_from"))
+      and "window" not in start and asked == ["/props", "/v1/models"] and "full from a limit for each model" in printed,
+      (start, code, asked, printed[:300]))
+start, code, printed, asked = start_of({"m": None, "other": 4096}, None, serve=router_server)
+check("... with a model loaded, the limit at the start is three quarters of the window it runs with (4,096), not of the context "
+      "it was trained for (262,144), and the start line says where it came from",
+      start is not None and start.get("limit") == 3072 and start.get("window") == 4096 and start.get("window_at") == "/v1/models"
+      and asked == ["/props", "/v1/models"], (start, asked))
+router_list = {"object": "list", "data": [
+    {"id": "a", "aliases": ["a-alias"], "context_length": 262144, "status": {"value": "loaded"}, "meta": {"n_ctx": 65536, "n_ctx_train": 262144}},
+    {"id": "b", "aliases": [], "context_length": 131072, "status": {"value": "unloaded"}},
+    {"id": "c", "context_length": 32768, "meta": {"n_ctx_train": 32768}}]}
+check("the window of a model that llama.cpp's router has loaded is taken under its name and its aliases (meta.n_ctx); the context "
+      "a model was trained for (context_length, meta.n_ctx_train) never is",
+      mp.windows_in("/v1/models", router_list) == [({"a", "a-alias"}, 65536)], mp.windows_in("/v1/models", router_list))
+
 # ---- the window, checked once the model has answered ----------------------------------------------------
 # A model server that drops the oldest messages of a request that does not fit into its window, without an
 # error, and counts only what it kept (Ollama does), never reaches a limit at or above that window: the
@@ -747,6 +803,34 @@ check("... and once the job's model has answered, its sessions' limit is three q
       len(windows) == 1 and windows[0].get("limit") == 6000 and windows[0].get("was") == 1536 and clears
       and all(c["tokens_before"] >= 3000 for c in clears) and "the limit for m is 6000 tokens" in got["console"],
       (windows, [c["tokens_before"] for c in clears]))
+
+# The same in front of llama.cpp's server in router mode, with no SMALL_HOURS_LIMIT: no model is loaded at the
+# start, and so there is no limit until the job's model has answered once.
+got = run(30, None, CANNED_WINDOW="8000", CANNED_REPORTS="router", CANNED_DROP="1", CANNED_MODEL="m")
+record = (got or {}).get("record", [])
+starts = [r for r in record if r["event"] == "start"]
+windows = [r for r in record if r["event"] == "window"]
+clears = [r for r in record if r["event"] == "clear"]
+check("in front of llama.cpp's router with no SMALL_HOURS_LIMIT: no limit at the start, and after the model's first answer three "
+      "quarters of the window it runs with (6,000, at /v1/models; not of the 262,144 it was trained for), said once",
+      len(starts) == 1 and starts[0].get("limit") is None and len(windows) == 1 and windows[0].get("model") == "m"
+      and windows[0].get("window") == 8000 and windows[0].get("limit") == 6000 and windows[0].get("at") == "/v1/models"
+      and "was" not in windows[0] and got["console"].count("the limit for m is 6000 tokens") == 1, (starts, windows))
+check("... so the memory is cleared before the window is full, and the job of 30 steps comes to its end",
+      len(clears) >= 1 and all(c["tokens_before"] < 8000 for c in clears) and any("all 30 steps are done" in t for t in got["texts"])
+      and not any(r["event"] == "count stopped" for r in record), ([c["tokens_before"] for c in clears], (got or {}).get("texts", [])[-1:]))
+
+got = run(30, None, CANNED_WINDOW="8000", CANNED_REPORTS="router-late", CANNED_DROP="1", CANNED_MODEL="m")
+record = (got or {}).get("record", [])
+windows = [r for r in record if r["event"] == "window"]
+clears = [r for r in record if r["event"] == "clear"]
+check("where the router reports no window for the model after its first answer, the proxy says so once and asks again after the "
+      "next answer; from then on the limit is three quarters of the window",
+      len(windows) == 2 and windows[0].get("limit") is None and "why" in windows[0] and windows[1].get("limit") == 6000
+      and got["console"].count("reports no window for m") == 1 and "the limit for m is 6000 tokens" in got["console"], windows)
+check("... and the job comes to its end, each clear before the window is full",
+      len(clears) >= 1 and all(c["tokens_before"] < 8000 for c in clears) and any("all 30 steps are done" in t for t in got["texts"]),
+      [c["tokens_before"] for c in clears])
 
 # A model server that reports no window and drops the oldest messages (an older Ollama): the limit cannot
 # be checked, and the sign is in the counts. The request grows, and the server counts no more than before.

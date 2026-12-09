@@ -96,7 +96,8 @@ GIVEN = {}          # the settings the command line gives, by the name of the se
 OPTIONS = (
     ("--upstream", "SMALL_HOURS_UPSTREAM", "HOST:PORT", "the model server, host:port, plain HTTP [127.0.0.1:8080]"),
     ("--limit", "SMALL_HOURS_LIMIT", "TOKENS", "tokens at which a session's context counts as full [three quarters of the "
-                                               "context window the model server reports]"),
+                                               "context window the model server reports; with llama.cpp's router, of "
+                                               "each model's, once it is loaded]"),
     ("--addr", "SMALL_HOURS_ADDR", "ADDRESS", "the address Small Hours listens on [127.0.0.1]"),
     ("--port", "SMALL_HOURS_PORT", "PORT", "the port it listens on [8098]"),
     ("--pass", "SMALL_HOURS_PASS", "LIST", "requests other than chat completions that are forwarded unchanged; * for every "
@@ -1919,7 +1920,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         guess = reckon(conv, len(data) - picture_bytes(system + view))
         if guess is not None:
             record["estimate"] = guess
-        if conv.full or (not conv.alone and guess is not None and guess >= limit):
+        if conv.full or (not conv.alone and guess is not None and limit is not None and guess >= limit):
             record["full_by"] = "count" if conv.full else "estimate"
             if self.watching is not None:
                 self.watching.line("--- the memory is full (%s tokens by the %s): the notes are asked for ---" % (
@@ -1988,9 +1989,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "prompt_before": conv.rate_tokens, "prompt": answer.prompt(), "limit": limit})
                     say("session %s: the request grew by %d bytes, and the model server counted %d tokens, no more than the %d "
                         "of the request before. It may be dropping the oldest messages to fit its context window (Ollama does "
-                        "so without an error), the task first. Set the limit (SMALL_HOURS_LIMIT, --limit; now %d) to about "
+                        "so without an error), the task first. Set the limit (SMALL_HOURS_LIMIT, --limit; %s) to about "
                         "three quarters of the window it really has." % (conv.key, sent - conv.rate_bytes, answer.prompt(),
-                                                                        conv.rate_tokens, limit))
+                                                                        conv.rate_tokens, "now %d" % limit if limit is not None else "not set"))
                 # the rate at which the next request of this conversation is reckoned (reckon)
                 conv.rate_bytes, conv.rate_tokens = sent, answer.prompt()
                 record["prompt"] = answer.prompt()
@@ -1999,7 +2000,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 conv.base = conv.tokens
             # what this request took by itself: a long answer to a small request is no sign of a full memory
             held = answer.prompt() if answer.prompt() is not None else conv.tokens
-            if not conv.alone and not ALWAYS and held >= limit and (first or record.get("cleared")):
+            if not conv.alone and not ALWAYS and limit is not None and held >= limit and (first or record.get("cleared")):
                 # The tool's own text and the task go on at every clear. Where they alone fill the memory, or
                 # where a request is as large as the limit right after a clear, a clear frees too little and
                 # the next one would follow at once, each at the price of a request for notes. Such a
@@ -2010,7 +2011,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log({"event": "left alone", "conv": conv.key, "tokens": held, "limit": limit, "why": why})
                 say("session %s: left alone from here on (%s: %d tokens, the limit is %d); its requests go on as they come"
                     % (conv.key, why, held, limit))
-            if not conv.alone and (ALWAYS or conv.tokens >= limit):
+            if not conv.alone and (ALWAYS or (limit is not None and conv.tokens >= limit)):
                 conv.full = True
         record.update({"replaced": len(conv.ids), "sent_messages": len(view), "bytes_sent": len(data), "status": answer.status,
                        "tokens": conv.tokens, "full": conv.full, "clears": conv.clears, "secs": round(time.time() - t0, 2)})
@@ -2035,11 +2036,17 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # ---- the context window the model server reports --------------------------------------------------------
 # Where model servers report the window they run a model with (not the largest it could take), in the
 # order they are asked: llama.cpp's server at /props (one model to a server); Ollama at /api/ps and LM
-# Studio at /api/v1/models, each only for a model that is loaded; vLLM at /v1/models.
+# Studio at /api/v1/models, each only for a model that is loaded; vLLM at /v1/models. llama.cpp's server
+# in router mode (several models, each started when a request names it) answers /props for itself, with
+# "role": "router" and no window, and lists at /v1/models the window of each model that is loaded
+# (meta.n_ctx); context_length and meta.n_ctx_train there are the most a model was trained for, which
+# is not its window, and are never taken.
 WINDOW_PATHS = ("/props", "/api/ps", "/api/v1/models", "/v1/models")
+ROUTER = False                  # the model server is llama.cpp's server in router mode (server_window saw its /props)
 MODELS_CHECKED = 64             # the most models whose window is asked (check_window); the others keep the limit
 window_lock = threading.Lock()
 model_limits = {}               # the limit for sessions that use each model, once its window was asked (check_window)
+no_window = set()               # models with no limit at all, whose window the server did not report: asked again (check_window)
 
 
 def upstream_json(path, auth=None):
@@ -2095,8 +2102,14 @@ def windows_in(path, body):
                     found.append(({n for n in (instance.get("id"), m.get("key")) if isinstance(n, str)}, window))
     else:
         for m in listed(body, "data"):
+            aliases = m.get("aliases") if isinstance(m.get("aliases"), list) else []
+            names = {n for n in [m.get("id")] + aliases if isinstance(n, str)}
+            meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
             if count(m.get("max_model_len")):
-                found.append(({m["id"]} if isinstance(m.get("id"), str) else set(), m["max_model_len"]))
+                found.append((names, m["max_model_len"]))
+            elif count(meta.get("n_ctx")):
+                # llama.cpp's server in router mode, for a model that is loaded: the window it runs with
+                found.append((names, meta["n_ctx"]))
     return found
 
 
@@ -2112,12 +2125,19 @@ def server_window(model="", auth=None):
     requests; empty: any model it has), asked at each path of WINDOW_PATHS in turn until one reports a
     window: (window, the path) or (None, why not). For a model by name, only a window reported for that
     name or for whichever model the server has counts; without a name, the smallest one reported. AUTH:
-    the agent's key for the model server, where it sends one."""
+    the agent's key for the model server, where it sends one. Where /props says that the server is
+    llama.cpp's in router mode, ROUTER is set, and of the other paths only /v1/models is asked."""
+    global ROUTER
+    router = False
     for path in WINDOW_PATHS:
+        if router and path != "/v1/models":
+            continue
         try:
             body = upstream_json(path, auth)
         except OSError as e:
             return None, "it does not answer: %s" % (e.strerror or type(e).__name__)
+        if path == "/props" and isinstance(body, dict) and body.get("role") == "router":
+            router = ROUTER = True
         found = windows_in(path, body)
         if found and model:
             found = [(names, window) for names, window in found if names is None or any(same_model(model, n) for n in names)]
@@ -2125,11 +2145,16 @@ def server_window(model="", auth=None):
                 return None, "it reports none for %s at %s" % (model, path)
         if found:
             return min(window for names, window in found), path
+    if router:
+        return None, "it is llama.cpp's server in router mode, and /v1/models reports no window (only a loaded model's)"
     return None, "asked at %s" % ", ".join(WINDOW_PATHS)
 
 
 def limit_for(model):
-    """The limit for sessions whose requests name MODEL: as check_window set it, else SMALL_HOURS_LIMIT's."""
+    """The limit for sessions whose requests name MODEL: as check_window set it, else SMALL_HOURS_LIMIT's.
+    None where neither is known yet: in front of llama.cpp's router with no SMALL_HOURS_LIMIT, until the
+    model has answered once (main). Then nothing is cleared by the count; a request that does not fit into
+    the window is turned down by the server, and that brings a clear all the same (Handler.serve)."""
     return model_limits.get(model, LIMIT)
 
 
@@ -2141,19 +2166,34 @@ def check_window(model, auth=None):
     stays, unless it is not below the window: then it is lowered to three quarters of it. A limit at or
     above the window is never reached where a server drops the oldest messages to make a request fit
     (Ollama does so without an error), and the memory would never be cleared. Each check is a line of
-    the record, and a limit that changes a line on the console too. AUTH: the agent's key for the model
-    server, where it sends one (upstream_json)."""
+    the record, and a limit that changes a line on the console too. Where there is no limit at all for
+    the model (llama.cpp's router, SMALL_HOURS_LIMIT not set) and the server reports no window for it,
+    it is asked again after the model's next answer; the record and the console say so once. AUTH: the
+    agent's key for the model server, where it sends one (upstream_json)."""
     with window_lock:
-        if model in model_limits or len(model_limits) >= MODELS_CHECKED:
+        if model in model_limits or (model not in no_window and len(model_limits) + len(no_window) >= MODELS_CHECKED):
             return
         window, at = server_window(model, auth)
         limit = LIMIT
         if window is not None and (not LIMIT_GIVEN or LIMIT >= window):
             limit = max(1, window * 3 // 4)
-        model_limits[model] = limit
+        if limit is None:
+            if model in no_window:
+                return
+            no_window.add(model)
+        else:
+            no_window.discard(model)
+            model_limits[model] = limit
     entry = {"event": "window", "model": model[:200], "window": window, "limit": limit}
     entry.update({"at": at} if window is not None else {"why": at})
-    if limit != LIMIT:
+    if limit is None:
+        say("the model server reports no window for %s (%s): its sessions' memory is cleared only where the model server "
+            "turns a request down for want of room. Set SMALL_HOURS_LIMIT (--limit) to about three quarters of the window "
+            "the model runs with." % (model or "the model", at))
+    elif LIMIT is None:
+        say("the limit for %s is %d tokens: three quarters of the window of %d tokens that the model server reports at %s"
+            % (model or "the model", limit, window, at))
+    elif limit != LIMIT:
         entry["was"] = LIMIT
         say("the limit for %s is %d tokens: three quarters of the window of %d tokens that the model server reports at %s "
             "(it was %s%s)" % (model or "the model", limit, window, at, LIMIT, ", not below that window" if LIMIT_GIVEN else ""))
@@ -2388,7 +2428,16 @@ def main():
     limit_from, window, window_at = given_as("SMALL_HOURS_LIMIT"), None, None
     if LIMIT is None:
         window, window_at = server_window()
-        if window is None:
+        if window is not None:
+            LIMIT = window * 3 // 4
+            limit_from = "three quarters of the window of %d tokens that the model server reports at %s" % (window, window_at)
+        elif ROUTER:
+            # llama.cpp's router with no model loaded: it starts a model when a request names one, and reports
+            # that model's window from then on. So each model's limit is taken once it has answered
+            # (check_window), and until then nothing is cleared by the count (limit_for).
+            limit_from = ("three quarters of each model's window, which llama.cpp's router reports once the model is loaded: "
+                          "asked after the model's first answer")
+        else:
             print("Small Hours: SMALL_HOURS_LIMIT is not set, and the model server at %s:%d did not report its context window (%s)."
                   % (UP_HOST, UP_PORT, window_at), file=sys.stderr)
             print("Ollama and LM Studio report it only for a model that is loaded: load the model first, or set SMALL_HOURS_LIMIT", file=sys.stderr)
@@ -2396,8 +2445,6 @@ def main():
             print("model server really has. Where the server does not report its window, a limit above it means that the memory", file=sys.stderr)
             print("is never cleared.", file=sys.stderr)
             sys.exit(2)
-        LIMIT = window * 3 // 4
-        limit_from = "three quarters of the window of %d tokens that the model server reports at %s" % (window, window_at)
     try:
         if not LOG_GIVEN:
             os.makedirs(os.path.dirname(LOG), mode=0o700, exist_ok=True)     # the folder is the user's alone
@@ -2460,9 +2507,10 @@ def main():
     if LIVE is not None:
         log({"event": "live", "folder": LIVE, "deleted": clean_live()})
         shown = "views and inboxes in %s" % LIVE
-    print("Small Hours %s on %s:%d, model server %s:%d, full from %d tokens (%s), a tool's result cut to %d characters, "
+    print("Small Hours %s on %s:%d, model server %s:%d, full from %s (%s), a tool's result cut to %d characters, "
           "passed on besides chat completions: %s, record %s, %s, %s"
-          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept, shown), flush=True)
+          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, "%d tokens" % LIMIT if LIMIT is not None else "a limit for each model",
+             limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept, shown), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

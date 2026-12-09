@@ -28,13 +28,16 @@ With 3 or more it never hands its notes over.
 Its token count is a quarter of the request's bytes, and 12 for the answer. Standard library only.
 
 With CANNED_WINDOW=N it has a context window of N tokens, and CANNED_REPORTS says where it reports
-it, as one of four model servers does: "props" (llama.cpp's server: /props), "ps" (Ollama: /api/ps,
+it, as one of the model servers does: "props" (llama.cpp's server: /props), "ps" (Ollama: /api/ps,
 for each model that has had a chat request, as Ollama lists the models it has loaded), "lmstudio"
-(LM Studio: /api/v1/models, likewise), "vllm" (vLLM: /v1/models, for CANNED_MODEL); anything else:
-nowhere. CANNED_ALSO=name:N,... lists more models with their windows from the start (a model that
-another program loaded). With CANNED_DROP=1 a request over the window is not refused: the oldest
-messages are dropped until the rest fits (the system messages and the newest message stay), and the
-count is that of what is kept, as Ollama does it without an error.
+(LM Studio: /api/v1/models, likewise), "vllm" (vLLM: /v1/models, for CANNED_MODEL), "router"
+(llama.cpp's server in router mode: /props answers for the router itself, with no window, and
+/v1/models lists every model with the context it was trained for, and the window only of a model
+that is loaded, likewise), "router-late" (the same, but a model's window only from its second chat
+request on); anything else: nowhere. CANNED_ALSO=name:N,... lists more models with their windows
+from the start (a model that another program loaded). With CANNED_DROP=1 a request over the window
+is not refused: the oldest messages are dropped until the rest fits (the system messages and the
+newest message stay), and the count is that of what is kept, as Ollama does it without an error.
 
   CANNED_ADDR (127.0.0.1)  CANNED_PORT (8099)  CANNED_MODEL (canned-model)
   CANNED_LOG (canned-model.jsonl in the system's folder for temporary files)
@@ -84,6 +87,7 @@ served = 0                                  # calls handed out so far as steps o
 noted = 0                                   # times it handed its notes over
 strayed = 0                                 # times it called a command where it was asked for its notes
 loaded = []                                 # the models that have had a chat request, in that order
+requests_of = {}                            # how many chat requests each model has had
 loaded_lock = threading.Lock()
 
 
@@ -213,7 +217,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if WINDOW and REPORTS == "vllm":
                 data = [{"id": n, "object": "model", "created": 0, "owned_by": "canned", "root": n, "max_model_len": w}
                         for n, w in reported()]
+            elif WINDOW and REPORTS in ("router", "router-late"):
+                # every model the router can start, each with the context it was trained for (which is not its
+                # window), and the window it runs with (meta.n_ctx) only for a model that is loaded
+                with loaded_lock:
+                    late = {n for n in loaded if REPORTS == "router-late" and requests_of.get(n, 0) < 2}
+                windows = {n: w for n, w in reported() if n not in late}
+                data = [{"id": n, "aliases": [], "tags": [], "object": "model", "owned_by": "llamacpp", "created": 0,
+                         "context_length": 262144, "status": {"value": "loaded" if n in windows else "unloaded"},
+                         **({"meta": {"n_ctx": windows[n], "n_ctx_train": 262144}} if n in windows else {})}
+                        for n in dict.fromkeys([MODEL] + [n for n, _ in reported()])]
             self.send_json(200, {"object": "list", "data": data})
+        elif WINDOW and REPORTS in ("router", "router-late") and path == "/props":
+            # the router answers for itself: no model, and so no window
+            self.send_json(200, {"role": "router", "max_instances": 1, "models_autoload": True, "model_alias": "llama-server",
+                                 "model_path": "none", "default_generation_settings": {"params": None, "n_ctx": 0}})
         elif WINDOW and REPORTS == "props" and path == "/props":
             self.send_json(200, {"default_generation_settings": {"n_ctx": WINDOW}, "total_slots": 1})
         elif WINDOW and REPORTS == "ps" and path == "/api/ps":
@@ -245,6 +263,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with loaded_lock:
             if model not in loaded:
                 loaded.append(model)
+            requests_of[model] = requests_of.get(model, 0) + 1
         prompt = max(1, len(raw) // 4)
         if WINDOW and DROP and prompt > WINDOW:
             prompt = size_of(req, kept_for_window(req))

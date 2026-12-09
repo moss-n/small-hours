@@ -118,9 +118,12 @@ The commands below are those of the installed package. To run the files instead,
    `127.0.0.1:8080`, where llama.cpp's server listens unless told otherwise, is also Small Hours'
    default; Ollama listens on port 11434. Without a limit, Small Hours asks the model server for its
    context window and sets the limit to three quarters of it. llama.cpp's server, Ollama, LM Studio
-   and vLLM report it, Ollama and LM Studio only while a model is loaded. Where the server reports
-   none, give the limit yourself, three quarters of the window the model runs with (for 32,768:
-   `--limit 24576`); Small Hours does not start without one. Once the model has answered, Small
+   and vLLM report it, Ollama and LM Studio only while a model is loaded. llama.cpp's server in
+   router mode (several models behind one server) reports a model's window only once that model is
+   loaded; Small Hours starts in front of it all the same and takes each model's limit after the
+   model's first response. Where the server reports none, give the limit yourself, three quarters
+   of the window the model runs with (for 32,768: `--limit 24576`); Small Hours does not start
+   without one. Once the model has answered, Small
    Hours checks the limit against that model's window, and lowers a limit set at or above it. Each
    option can be set in the environment instead (`SMALL_HOURS_UPSTREAM`, `SMALL_HOURS_LIMIT`; see
    [Configuration](https://github.com/moss-n/small-hours/blob/v0.5.0/README.md#configuration)).
@@ -382,7 +385,7 @@ default.
 | Option | Variable | Default | Description |
 |---|---|---|---|
 | `--upstream` | `SMALL_HOURS_UPSTREAM` | `127.0.0.1:8080` | Model server address, `host:port`, plain HTTP (`http://` before it is accepted; `https://` and a path are not) |
-| `--limit` | `SMALL_HOURS_LIMIT` | Three quarters of the context window the server reports | Token count at which the context counts as full: the count of the previous response (prompt plus completion, as counted by the server), or the estimate for the request about to be forwarded. When not set, Small Hours asks the model server for its window at startup and takes three quarters of it, and once a model has answered, three quarters of that model's own window. llama.cpp's server, Ollama, LM Studio and vLLM report their window, Ollama and LM Studio only while a model is loaded; for a server that reports none, it must be set. A limit that is set is checked too: at or above the window the server reports for a model, it is lowered to three quarters of that window, and the console says so |
+| `--limit` | `SMALL_HOURS_LIMIT` | Three quarters of the context window the server reports | Token count at which the context counts as full: the count of the previous response (prompt plus completion, as counted by the server), or the estimate for the request about to be forwarded. When not set, Small Hours asks the model server for its window at startup and takes three quarters of it, and once a model has answered, three quarters of that model's own window. llama.cpp's server, Ollama, LM Studio and vLLM report their window, Ollama and LM Studio only while a model is loaded; llama.cpp's server in router mode reports a model's window once that model is loaded, and Small Hours starts in front of it without one, taking each model's limit after the model's first response; for a server that reports none, it must be set. A limit that is set is checked too: at or above the window the server reports for a model, it is lowered to three quarters of that window, and the console says so |
 | `--addr`, `--port` | `SMALL_HOURS_ADDR`, `SMALL_HOURS_PORT` | `127.0.0.1`, `8098` | Address and port Small Hours listens on |
 | `--pass` | `SMALL_HOURS_PASS` | `GET /v1/models, GET /models, GET /props, GET /health` | Requests other than chat completions that are forwarded unchanged, separated by commas: a path, with `GET` or `POST` before it (`GET` when none is given), compared without its query. `*` forwards every GET and POST request; an empty value, none. Anything not listed gets a 404 |
 | `--result-chars` | `SMALL_HOURS_RESULT_CHARS` | `12000` | Maximum characters of one tool result (a message of the role `tool`) forwarded to the model; `0` disables the cap |

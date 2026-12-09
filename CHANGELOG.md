@@ -17,6 +17,16 @@ before 1.0.0, a minor version may change a setting or a behaviour.
   model server receives is unchanged. The record has six new events (`told`, `told moved`,
   `told empty`, `told not removed`, `live`, `live not kept`) and new fields (`told_new` and
   `told_in` in `request`, `told_handed_over` and `told_left_out` in `clear`, `live` in `start`).
+- **Starts in front of llama.cpp's server in router mode without a limit.** A router (one server for
+  several models, each loaded when a request names it) answers `/props` for itself, with no window,
+  and lists a model's window at `/v1/models` (`meta.n_ctx`) only while the model is loaded, so
+  Small Hours found no window and, with `SMALL_HOURS_LIMIT` not set, did not start. It now starts,
+  takes a model's window from there once the model has answered (asked again after the next
+  response where none was reported yet), and gives that model's sessions three quarters of it.
+  Until then a session is cleared only where the model server turns a request down for want of
+  room. The `context_length` and `meta.n_ctx_train` listed there are the context a model was
+  trained for, not its window, and are never taken. In front of a router, `limit` in the `start`
+  event is null where no model is loaded, and so is `limit` in a `window` event that found none.
 - **Released on GitHub.** The wheel and the source package are attached to the release `v0.5.0` on
   GitHub, and the README's quick start installs the wheel from there with pipx or uv. Small Hours is
   not published on PyPI.
