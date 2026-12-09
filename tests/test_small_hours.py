@@ -1933,6 +1933,287 @@ mp.made.clear()
 mp.made.update(saved[1])
 mp.KEEP_MOST, mp.STATE = keep_most, saved[2]
 
+# ---- following a session, and messages sent in -----------------------------------------------------------
+conv = mp.Conversation("feedbeefcafe0001", "the task", "feedbeefcafe0001")
+rest = history(2)
+m1 = mp.tell_now(conv, rest, "  Look at the error first.  ")
+whole, n = mp.told_into(conv, rest, rest)
+check("a message sent in goes in after the last message of the agent's history, as a message of the user's under its mark, "
+      "and the agent's own messages stay as they came",
+      n == 1 and whole == rest + [user(mp.TOLD_HEAD + "\n\nLook at the error first.")] and m1["text"] == "Look at the error first.", whole[-2:])
+later = rest + step(3) + step(4)
+whole, n = mp.told_into(conv, later, later)
+check("... in every later request it stands at that same place, as if the agent had sent it",
+      n == 1 and whole == rest + [mp.told_message(m1)] + step(3) + step(4), [w.get("role") for w in whole])
+m2, m3 = mp.tell_now(conv, later, "Second."), mp.tell_now(conv, later, "Third.")
+whole, n = mp.told_into(conv, later + step(5), later + step(5))
+check("... two messages that come with one request stand there in the order they came",
+      n == 3 and whole == rest + [mp.told_message(m1)] + step(3) + step(4) + [mp.told_message(m2), mp.told_message(m3)] + step(5))
+c = cleared(history(3))
+r = history(3) + step(4)
+m = mp.tell_now(c, r, "After the clear.")
+view, how = mp.place(c, r + step(5))
+whole, n = mp.told_into(c, r + step(5), view)
+check("after a clear a message stands at its place after the handoff and what came since",
+      how == "found" and n == 1 and whole == [c.handoff] + step(4) + [mp.told_message(m)] + step(5), how)
+c = mp.Conversation("feedbeefcafe0002", "the task", "feedbeefcafe0002")
+m = mp.tell_now(c, history(3), "Moved.")
+back = history(2) + step(9) + step(10)          # its third step taken back, two others in its place
+whole, n = mp.told_into(c, back, back)
+check("a message whose place the agent took back (what it came after is gone) moves to the end of the history",
+      n == 1 and whole == back + [mp.told_message(m)] and c.placed[0]["at"] == len(back), c.placed)
+long_one = mp.tell_now(mp.Conversation("feedbeefcafe0003", "t"), history(1), "x" * (mp.TELL_MOST + 500))
+check("a message longer than TELL_MOST (%d) characters is cut there, and how long it was is kept" % mp.TELL_MOST,
+      len(long_one["text"]) == mp.TELL_MOST and long_one["was"] == mp.TELL_MOST + 500)
+
+h = mp.Conversation("feedbeefcafe0004", "THE-TASK-TEXT", "feedbeefcafe0004")
+h.notes, h.next, h.clears, h.noted = "THE-NOTES", "do x", 1, 1
+plain, plain_without = mp.handoff_text(h), mp.handoff_without_notes(h)
+mp.tell_now(h, history(1), "First message.\nIt has two lines.")
+mp.tell_now(h, history(1), "Second message.")
+full, full_without = mp.handoff_text(h), mp.handoff_without_notes(h)
+block = "\n" + "\n".join(mp.told_lines(h))
+at = [full.find(s) for s in ("THE-TASK-TEXT", "THE-NOTES", "WHAT TO DO NOW", "MESSAGES FROM THE USER", "First message.\nIt has two lines.",
+                             "Second message.")]
+check("a clear hands over the messages sent in at the end of its message, after what to do now, word for word and oldest "
+      "first; the rest of its message is as it is without them", min(at) >= 0 and at == sorted(at) and full == plain + block, full[-700:])
+check("... so does a clear without fresh notes", full_without == plain_without + block, full_without[-400:])
+check("... and where no message was sent in, neither says a word of them",
+      "MESSAGES FROM THE USER" not in plain + plain_without and mp.told_lines(mp.Conversation("k", "t")) == [])
+for i in range(3):
+    mp.tell_now(h, history(1), str(i) * mp.TELL_MOST)
+kept, left = mp.told_kept(h)
+lines = mp.told_lines(h)
+check("a clear hands over the newest messages up to TOLD_MOST (%d) characters, and a line says how many older ones are left out" % mp.TOLD_MOST,
+      [m["text"][0] for m in kept] == ["1", "2"] and left == 3 and "[3 older messages left out here, for room]" in lines, (len(kept), left, lines[:2]))
+h.watched = 7
+h.forget()
+check("a session that begins again (its history thrown away) begins without the messages sent in, and its view shows it "
+      "begin again", h.told == [] and h.placed == [] and h.watched == 0)
+
+saved_state = mp.STATE
+mp.STATE = tempfile.mkdtemp(prefix="small-hours-told-")
+s = mp.Conversation("feedbeefcafe0005", "the task", "feedbeefcafe0005")
+mp.tell_now(s, history(2), "Kept across a restart.")
+s.watched = 5
+mp.save(s)
+with io.open(mp.state_path(s.key), encoding="utf-8") as f:
+    obj = json.load(f)
+back = attempt(lambda: mp.state_from(obj, s.key + ".json")[0])
+check("the messages sent in, their places and the view's place are kept in the session's state file, and read back",
+      isinstance(back, mp.Conversation) and back.told == s.told and back.placed == s.placed and back.watched == 5, back)
+older = attempt(lambda: mp.state_from({k: v for k, v in obj.items() if k not in mp.LIVE_FIELDS}, s.key + ".json")[0])
+check("... a state file written before they were is read too, its session without messages",
+      isinstance(older, mp.Conversation) and older.told == [] and older.placed == [] and older.watched == 0, older)
+odd = attempt(lambda: mp.state_from(dict(obj, placed=[{"id": 7, "at": 1, "after": "x"}]), s.key + ".json"))
+check("... and one whose places name a message it does not hold is not read", isinstance(odd, ValueError), odd)
+mp.STATE = saved_state
+
+box = tempfile.mkdtemp(prefix="small-hours-inbox-")
+os.makedirs(os.path.join(box, "inbox"))
+for name, text in (("2.txt", "second"), ("1.txt", "first"), ("3.part", "half of one")):
+    with io.open(os.path.join(box, "inbox", name), "w", encoding="utf-8") as f:
+        f.write(text)
+t = mp.Conversation("feedbeefcafe0006", "t")
+got_msgs = mp.take_messages(t, box)
+t.told.append({"id": 1, "t": "x", "text": "first", "file": "1.txt"})
+check("the inbox: a file NAME.txt is a message, taken in the order of the names; a file still being written (another name) is "
+      "not, and one taken already is not taken again",
+      got_msgs == [("1.txt", "first"), ("2.txt", "second")] and mp.take_messages(t, box) == [("2.txt", "second")], got_msgs)
+
+
+box = tempfile.mkdtemp(prefix="small-hours-view-")
+v = mp.View(box)
+t = mp.Conversation("feedbeefcafe0007", "a task \x1b[31min red\x1b[0m")
+t.requests = 1
+v.request(t, history(0) + [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                           {"role": "tool", "tool_call_id": "c1", "content": "a\x1b[2Jb\r\nc‮d\x07"}])
+v.part({"content": "x\x1b]0;a title\x07y\rz"})
+v.close()
+seen = io.open(os.path.join(box, "view.txt"), encoding="utf-8").read()
+check("the view shows control characters, and the marks that turn the direction of text, as harmless signs: what a tool "
+      "returned or the model wrote cannot move the cursor, rewrite lines or change the title where the view is read",
+      not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮]", seen) and "a task ␛[31min red␛[0m" in seen
+      and "a␛[2Jb\nc·d·" in seen and "x␛]0;a title·y·z" in seen, ascii(seen))
+tampered = tempfile.mkdtemp(prefix="small-hours-tampered-")
+os.makedirs(os.path.join(tampered, "feedbeefcafe0008", "inbox"))
+with io.open(os.path.join(tampered, "feedbeefcafe0008", "view.txt"), "w", encoding="utf-8", newline="") as f:
+    f.write("=== Small Hours, session feedbeefcafe0008 ===\n[task]\nT\x1b]0;x\x07ask\n[text]\n\x1b[2J\x1b[Hgone\n")
+shown_view = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "watch", "--live", tampered, "--no-follow", "--chars", "0"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+shown_list = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "sessions", "--live", tampered],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+check("... and small-hours watch and small-hours sessions make harmless a view that someone else wrote such characters into",
+      shown_view.returncode == shown_list.returncode == 0 and not re.search(b"[\x00-\x08\x0b-\x1f\x7f]", shown_view.stdout.replace(b"\r\n", b"\n") + shown_list.stdout.replace(b"\r\n", b"\n"))
+      and "␛[2J␛[Hgone".encode() in shown_view.stdout and b"ask" in shown_list.stdout, (shown_view.stdout, shown_list.stdout))
+
+
+def steer_run(steps, limit, tells, live=""):
+    """A made-up tool's job through the proxy, against the stand-in. Before the requests that TELLS names
+    ({request number: [texts]}), small-hours tell puts each text into the session's inbox, with the settings
+    the proxy has. Then small-hours sessions and small-hours watch, with them too."""
+    work = tempfile.mkdtemp(prefix="small-hours-steer-")
+    canned_port, proxy_port = free_port(), free_port()
+    env = dict(os.environ)
+    record_at = os.path.join(work, "proxy.jsonl")
+    proxy_env = {**env, "SMALL_HOURS_PORT": str(proxy_port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % canned_port,
+                 "SMALL_HOURS_LIMIT": str(limit), "SMALL_HOURS_LOG": record_at, **({"SMALL_HOURS_LIVE": live} if live else {})}
+    command = [sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")]
+    procs = [subprocess.Popen([sys.executable, "-I", STAND_IN],
+                              env={**env, "CANNED_PORT": str(canned_port), "CANNED_STEPS": str(steps), "CANNED_LOG": os.path.join(work, "canned.jsonl")},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+             subprocess.Popen(command, env=proxy_env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+    said, raws, ended = [], [], None
+    messages = [{"role": "system", "content": "You are a tool's agent."}, user("Run the steps.\nThe second line of the task.")]
+    try:
+        if not (wait_for(canned_port) and wait_for(proxy_port)):
+            return None
+        for n in range(1, steps + 6):
+            for text in tells.get(n, []):
+                done = subprocess.run(command + ["tell", text], env=proxy_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                said.append((n, done.returncode, done.stdout.decode("utf-8", "replace")))
+            status, answer, data = post(proxy_port, {"model": "m", "messages": messages, "tools": [BASH], "stream": True,
+                                                     "stream_options": {"include_usage": True}})
+            raws.append(data)
+            if status != 200 or not answer.calls:
+                ended = data.decode("utf-8", "replace") if status == 200 else "HTTP %d" % status
+                break
+            messages = messages + [
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "call_%d" % len(messages), "type": "function", "function": answer.calls[0]}]},
+                {"role": "tool", "tool_call_id": "call_%d" % len(messages), "content": "\n".join(str(i) for i in range(1, 401))}]
+        listed = subprocess.run(command + ["sessions"], env=proxy_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        watched = subprocess.run(command + ["watch", "--no-follow", "--chars", "0"], env=proxy_env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=30)
+    finally:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            p.wait(timeout=10)
+    record = [json.loads(l) for l in io.open(record_at, encoding="utf-8") if l.strip()]
+    arrived = [json.loads(l)["body"] for l in io.open(os.path.join(work, "canned.jsonl"), encoding="utf-8") if l.strip()]
+    return {"work": work, "env": proxy_env, "command": command, "said": said, "raws": raws, "ended": ended, "messages": messages,
+            "record": record, "arrived": arrived, "listed": listed, "watched": watched,
+            "live": live if live and live != "off" else os.path.join(work, "small-hours-live")}
+
+
+def is_notes_ask(body):
+    return [t["function"]["name"] for t in body.get("tools") or []] == ["notes"]
+
+
+def told_in(body):
+    """The places in a request's messages that hold a message sent in."""
+    return [i for i, m in enumerate(body["messages"]) if isinstance(m.get("content"), str) and m["content"].startswith(mp.TOLD_HEAD)]
+
+
+# (Here the memory is full at every fifth request from the seventh on: 7, 12, 17, 22. A message sent before
+# the ninth stands in the ninth to the eleventh; the twelfth hands it over.)
+got = steer_run(24, 3000, {9: ["Look at the error first."], 14: ["Second message.", "Third message, with\ntwo lines."]})
+if got is None:
+    check("the stand-in and the proxy came up for the messages sent in", False)
+else:
+    tool_bodies = [b for b in got["arrived"] if not is_notes_ask(b)]
+    asks = [b for b in got["arrived"] if is_notes_ask(b)]
+    record, clears = got["record"], [r for r in got["record"] if r["event"] == "clear"]
+    told_events = [r for r in record if r["event"] == "told"]
+    key = told_events[0]["conv"] if told_events else "?"
+    check("small-hours tell, with the settings the proxy has, finds the session and says so; the made-up tool's job ends",
+          [s[:2] for s in got["said"]] == [(9, 0), (14, 0), (14, 0)] and all("The message is in the inbox of session %s" % key in s[2] for s in got["said"])
+          and "all 24 steps are done" in (got["ended"] or ""), (got["said"], (got["ended"] or "")[-200:]))
+    first = next((i for i, b in enumerate(tool_bodies) if told_in(b)), None)
+    b = tool_bodies[first] if first is not None else {"messages": []}
+    check("the request that came after the message was sent goes on with it as the last message, after what the tool handed back",
+          first is not None and told_in(b) == [len(b["messages"]) - 1] and b["messages"][-2].get("role") == "tool"
+          and b["messages"][-1]["content"] == mp.TOLD_HEAD + "\n\nLook at the error first.", first)
+    anchor = b["messages"][-2].get("tool_call_id") if first is not None else None
+    until = next((i for i in range(first + 1, len(tool_bodies)) if not told_in(tool_bodies[i])), None) if first is not None else None
+    between = tool_bodies[first + 1:until] if until else []
+    check("... each later request stands it at the same place, after that result and before the model's answer to it, up to the clear",
+          bool(between) and all(len(told_in(x)) == 1 and x["messages"][told_in(x)[0] - 1].get("tool_call_id") == anchor
+                                and x["messages"][told_in(x)[0] + 1].get("role") == "assistant" for x in between), [told_in(x) for x in between])
+    after = tool_bodies[until] if until else {"messages": []}
+    handoff = next((m["content"] for m in after["messages"] if isinstance(m.get("content"), str) and m["content"].startswith("Your memory was full")), "")
+    check("... the clear hands it over in the handoff, word for word, and it no longer goes in as a message of its own",
+          "MESSAGES FROM THE USER" in handoff and "Look at the error first." in handoff and not told_in(after), handoff[:400])
+    carried = [i + 1 for i, x in enumerate(tool_bodies) if told_in(x)]
+    check("a message sent in stands in the requests from the one it came with up to the clear, and in no other (here the "
+          "9th to the 11th, and the 14th to the 16th)", carried == [9, 10, 11, 14, 15, 16], carried)
+    two = next((x for x in tool_bodies if len(told_in(x)) == 2), None)
+    check("two messages sent before one request go in with it, in the order they were sent",
+          two is not None and [two["messages"][i]["content"] for i in told_in(two)]
+          == [mp.TOLD_HEAD + "\n\nSecond message.", mp.TOLD_HEAD + "\n\nThird message, with\ntwo lines."])
+    last_handoff = next((m["content"] for x in reversed(tool_bodies) for m in x["messages"]
+                         if isinstance(m.get("content"), str) and m["content"].startswith("Your memory was full")), "")
+    check("a clear after that hands over all three, oldest first",
+          last_handoff.index("Look at the error first.") < last_handoff.index("Second message.") < last_handoff.index("Third message, with\ntwo lines.")
+          if all(t in last_handoff for t in ("Look at the error first.", "Second message.", "Third message")) else False, last_handoff[:500])
+    ask_texts = [x["messages"][-1]["content"] for x in asks]
+    before_tell = [a for a, x in zip(ask_texts, asks) if not any(isinstance(m.get("content"), str) and (m["content"].startswith(mp.TOLD_HEAD) or "MESSAGES FROM THE USER" in m["content"]) for m in x["messages"])]
+    check("the request for the notes says that the messages sent in are handed back too, once there are some; before that it is word for word as it was",
+          bool(before_tell) and all(a == mp.NOTES_ASK for a in before_tell) and ask_texts[-1] == mp.NOTES_ASK + mp.TOLD_KEPT, ask_texts)
+    check("the record holds each message word for word with its number, and each clear after the first says how many it handed over",
+          [(r["id"], r["text"]) for r in told_events] == [(1, "Look at the error first."), (2, "Second message."), (3, "Third message, with\ntwo lines.")]
+          and [r.get("told_handed_over") for r in clears if r["clear"] > 0][-1] == 3 and any(r.get("told_in") for r in record if r["event"] == "request"),
+          ([(r["id"], r["text"]) for r in told_events], [r.get("told_handed_over") for r in clears]))
+    inbox = os.path.join(got["live"], key, "inbox")
+    check("the inbox is empty once the messages are in",
+          os.path.isdir(inbox) and not [n for n in os.listdir(inbox) if n.endswith(".txt")], os.listdir(inbox) if os.path.isdir(inbox) else inbox)
+    check("the made-up tool never saw a message sent in: its own history holds none, and no answer it got holds one",
+          not any(mp.TOLD_HEAD in json.dumps(m) for m in got["messages"]) and not any(mp.TOLD_HEAD.encode() in r for r in got["raws"]))
+    view_path = os.path.join(got["live"], key, "view.txt")
+    view_text = io.open(view_path, encoding="utf-8").read() if os.path.exists(view_path) else ""
+    wanted = ["=== Small Hours, session %s ===" % key, "[task]\nRun the steps.\nThe second line of the task.", "--- request 1,",
+              "[thinking]\nCanned reasoning.", "[call bash]\n{\"command\": \"seq 1 400\"}", "[result of bash, 1491 characters]\n1\n2\n", "\n20\n[... 370 lines left out of the view ...]\n391\n",
+              "[message sent in at", "Look at the error first.", "--- the memory is full", "--- clear 1: from here on the task, the notes and the next step",
+              "[notes]\n# Notes of the stand-in", "[next]\nrun step"]
+    check("the view holds the task, every request, the model's thinking and calls as they came, what the tool handed back (in part), "
+          "each message sent in, and each clear with its notes", all(w in view_text for w in wanted),
+          [w for w in wanted if w not in view_text])
+    cut_view = mp.shortened("a" * 3000 + "b" * 2000, mp.VIEW_RESULT)
+    check("the view shows a long result in part: its beginning and its end, and a line for what is left out between",
+          cut_view.startswith("a" * 1333 + "\n[... 3001 characters left out of the view ...]\n") and cut_view.endswith("b" * 666) and len(cut_view) < 2100,
+          cut_view[1300:1400])
+    check("small-hours sessions lists the session with its task's first line, and nothing waiting",
+          got["listed"].returncode == 0 and re.search(r"^%s\s+\d+ (s|min) ago\s+0\s+Run the steps\.$" % key,
+                                                      got["listed"].stdout.decode().replace("\r\n", "\n"), re.M) is not None,
+          got["listed"].stdout[-300:])
+    check("small-hours watch --no-follow --chars 0 prints the whole view, byte for byte",
+          got["watched"].returncode == 0 and view_text and got["watched"].stdout == io.open(view_path, "rb").read(), got["watched"].stdout[:200])
+    cli = lambda *args: subprocess.run(got["command"] + list(args), env=got["env"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    empty, too_long, nobody = cli("tell", "   "), cli("tell", "y" * (mp.TELL_MOST + 1)), cli("tell", "-s", "0000", "hello")
+    check("small-hours tell turns down an empty message and one longer than TELL_MOST, and a session it does not know; and puts nothing in",
+          (empty.returncode, too_long.returncode, nobody.returncode) == (2, 2, 1) and b"empty" in empty.stdout and b"4000 go in at most" in too_long.stdout
+          and b"no session is named" in nobody.stdout and not [n for n in os.listdir(inbox) if n.endswith(".txt")],
+          (empty.stdout, too_long.stdout[:200], nobody.stdout))
+
+got = steer_run(4, 100000, {2: ["Before any clear."]})
+if got is None:
+    check("the stand-in and the proxy came up for a message before any clear", False)
+else:
+    bodies = [b for b in got["arrived"] if not is_notes_ask(b)]
+    served = [r for r in got["record"] if r["event"] == "request"]
+    check("a message sent before any clear goes in too: the request that came with it and every one after it carry it at "
+          "its place, and the requests before it go on as the tool sent them",
+          len(bodies) >= 4 and [told_in(b) for b in bodies[:4]] == [[], [4], [4], [4]] and served[0]["bytes_in"] == served[0]["bytes_sent"]
+          and all(r["bytes_sent"] > r["bytes_in"] for r in served[1:4]) and "all 4 steps are done" in (got["ended"] or ""),
+          ([told_in(b) for b in bodies], [(r["bytes_in"], r["bytes_sent"]) for r in served]))
+
+got = steer_run(4, 100000, {2: ["Not taken."]}, live="off")
+if got is None:
+    check("the stand-in and the proxy came up with SMALL_HOURS_LIVE=off", False)
+else:
+    starts = [r for r in got["record"] if r["event"] == "start"]
+    served = [r for r in got["record"] if r["event"] == "request"]
+    check("with SMALL_HOURS_LIVE=off no view and no inbox is made, small-hours tell says so, and every request goes on as the tool sent it",
+          starts and starts[0].get("live") == "off" and not os.path.exists(os.path.join(got["work"], "small-hours-live"))
+          and got["said"] and got["said"][0][1] == 2 and "SMALL_HOURS_LIVE is off" in got["said"][0][2]
+          and all(r["bytes_in"] == r["bytes_sent"] for r in served) and "all 4 steps are done" in (got["ended"] or ""),
+          (starts, got["said"], [(r["bytes_in"], r["bytes_sent"]) for r in served]))
+empty_live = tempfile.mkdtemp(prefix="small-hours-nolive-")
+done = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "tell", "--live", empty_live, "hello"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+check("small-hours tell where no session has a view yet says so and puts nothing anywhere",
+      done.returncode == 1 and b"no session has a view" in done.stdout and os.listdir(empty_live) == [], done.stdout)
+
 # ---- the version ---------------------------------------------------------------------------------
 done = subprocess.run([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py"), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
 check("--version says the version and ends, and the version is three numbers",
@@ -1949,7 +2230,7 @@ for name in ("README.md", "USING-SMALL-HOURS.md"):
         pages[name] = f.read()
 missing = [(n, where) for n in read_by_code for where, text in [("--help", help_text)] + sorted(pages.items()) if n not in text]
 check("--help lists every setting the proxy reads, with its default, and README.md and USING-SMALL-HOURS.md name each",
-      done.returncode == 0 and len(read_by_code) == 13 and not missing, (read_by_code, missing))
+      done.returncode == 0 and len(read_by_code) == 14 and not missing, (read_by_code, missing))
 options_missing = [(option, where) for option, name, _, _ in getattr(mp, "OPTIONS", ()) for where, text in
                    [("--help", help_text)] + sorted(pages.items()) if option not in text or (where == "--help" and "%s: " % name not in text)]
 check("every setting is an option of the command line as well, --help names each beside its setting, and "

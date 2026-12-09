@@ -3,6 +3,24 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.5.0 (2026-12-08)
+
+- **Follow a session, and send it a message.** `small-hours watch` shows a session as it goes: what
+  the tools return, what the model writes as the model server streams it (its thinking, its text and
+  its tool calls), and each clear with its notes. `small-hours tell "..."` sends the session a
+  message: it goes into the session's next request, after what the tools returned, stays at that
+  place, and every clear hands it over verbatim, at the end of the message that takes the history's
+  place, as counting over the next step where the two differ. What the view and the commands print
+  shows control characters as harmless signs. `small-hours sessions` lists the sessions. A session's
+  view and inbox are in a folder of its own under the new setting `SMALL_HOURS_LIVE` (`--live`; by
+  default `small-hours-live` beside the record; `off` for none). Where no message is sent, what the
+  model server receives is unchanged. The record has six new events (`told`, `told moved`,
+  `told empty`, `told not removed`, `live`, `live not kept`) and new fields (`told_new` and
+  `told_in` in `request`, `told_handed_over` and `told_left_out` in `clear`, `live` in `start`).
+- The texts the model reads are unchanged where no message is sent. Where one is sent, the model
+  reads the message itself, a block of such messages at the end of the message that takes the
+  history's place after a clear, and one sentence more in the request for the notes.
+
 ## 0.4.0 (2026-12-08)
 
 - **The limit is checked against the model server's context window.** Once a model has answered,

@@ -16,14 +16,15 @@ unchanged. It sits between the agent and the model server. When the context reac
 it asks the model for notes, in a request of its own that can be answered with nothing but the notes
 and a next step. From then on it sends the model server the task, verbatim, and those notes in place
 of the earlier history. The agent keeps sending its full history and is not told. Nothing is
-summarized.
+summarized. A person, or a program, can follow each session as it runs and send it a message,
+which the model receives with its next request and keeps across every clear.
 
 This works only if four things are right. Four different parties do them, and only the first behaves
 the same way every time:
 
 | | What | Done by | The same every time? |
 |---|---|---|---|
-| **The mechanism** | Counting the context, estimating a request's tokens from its size before it is forwarded, requesting the notes as a call of its own tool, holding the agent's request while it does, putting the task and the notes in place of the earlier history, finding that position again in every request, capping tool results, holding the limit below the window the model server reports, making room when a request does not fit the window, keeping a waiting agent's stream open, keeping each session's state across a restart, forwarding only chat completions and the requests it is told to | Small Hours (code) | Yes |
+| **The mechanism** | Counting the context, estimating a request's tokens from its size before it is forwarded, requesting the notes as a call of its own tool, holding the agent's request while it does, putting the task and the notes in place of the earlier history, finding that position again in every request, capping tool results, holding the limit below the window the model server reports, making room when a request does not fit the window, keeping a waiting agent's stream open, keeping each session's state across a restart, forwarding only chat completions and the requests it is told to, writing each session's view and putting the messages sent to it into its requests | Small Hours (code) | Yes |
 | **The setup** | The isolated environment the agent runs in, Small Hours between the agent and the model server, the limit, the agent's built-in compaction turned off, a limit on thinking | You, once per machine | Yes, once it is set |
 | **The task prompt** | The session's first message: the whole job, its steps, and for each step a command that checks it | **Your assistant (or you), for every job** | No: it is judgment, and it decides whether the job goes well |
 | **The work** | The changes, the notes, the moment it considers the job finished | The model | No |
@@ -127,8 +128,9 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   continue from is a hope: the files hold the work, the notes only what the model knew of it.*
 - **Then the clear.** From that request on, the model server receives: the agent's own system
   message; one message that holds the task (the session's first message, verbatim, whatever its
-  length), the notes, and, under "WHAT TO DO NOW", the `next` field; and after it the agent's own
-  messages from the point of the clear on, in their order and unchanged. *Guarantee.*
+  length), the notes, under "WHAT TO DO NOW" the `next` field, and last the messages sent with
+  `small-hours tell` where there are any (below); and after it the agent's own messages from the
+  point of the clear on, in their order and unchanged. *Guarantee.*
 - **The agent is not told.** It keeps its full history and sends it with every request. Small Hours
   finds in each request the messages its one message replaces, by a fingerprint of each.
   *Guarantee.* An agent may change its history in three ways, and Small Hours handles each:
@@ -147,6 +149,27 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   are kept, and 256 sessions in all; beyond that, the session used longest ago is dropped, with its
   state file, and starts afresh if it returns. *Guarantee, with one limit: two sessions whose
   histories are identical, tool call IDs included, cannot be told apart without the header.*
+- **A person can follow a session and send it a message** (`SMALL_HOURS_LIVE`; section 5 shows the
+  commands). Each session has a folder there, named as the record names the session (`conv`). Its
+  `view.txt` grows as the session goes: the task, then for each request what the tools returned
+  since the request before (a long result in part: its first 20 and last 10 lines, at most 2,000
+  characters) and what the model writes as the model server streams it (its thinking, its text and
+  its tool calls), and each clear with its notes. `small-hours tell` writes a message into the
+  folder's `inbox`. Small Hours takes it at the session's next request and adds it after the last
+  message of the agent's history (the result of the last tool call, as a rule), as a user message
+  that begins `[A message from the user, sent while you were working:]`. From then on it stands at
+  that place in every request, as if the agent had sent it, up to the next clear. Every clear hands
+  over the messages sent in so far, verbatim and oldest first, at the end of its message, after the
+  next step, with a line saying that they count over the next step where the two differ (the newest
+  8,000 characters of them, with a line that says how many older ones were left out). The request
+  for the notes tells the model that the messages come back after the clear, and that its next step
+  must not go against them. They stand last, so that they are what the model reads just before it
+  acts. When the agent takes back the message after which
+  one stood, the message moves to the end of the history. The agent is not told: its own history
+  never holds such a message, and nothing it receives does. A session that starts afresh (above)
+  starts without them. Where no message is sent, every request goes on as it would without this.
+  *Guarantee that a message reaches the model with the next request and is handed over at every
+  clear. That the model does what it says is a hope.*
 - **Tool results are capped.** A tool result longer than `SMALL_HOURS_RESULT_CHARS` characters
   (12,000) is forwarded as its beginning (six tenths) and its end (three tenths), cut at line ends
   where there are any. A line in between states how many characters were left out and, where the cut
@@ -194,13 +217,14 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   While it runs, its port is its own: on Windows no other program can listen on it beside Small
   Hours, and a second Small Hours on the same port exits at startup with a message that names
   `SMALL_HOURS_PORT`. A restart can take the port again at once. *Guarantee.*
-- **It executes nothing and opens no files but its record and its state folder.** It talks to one
-  address, the model server, with the agent's requests and its own: the requests for the notes and
-  the lookups of the context window (above). The agent's own key for that server (the
-  `Authorization` header) is passed on, and never written to the record or the state files. A record
-  or state file it creates is readable by its owner only (where the system has such permissions),
-  and by default both lie in a folder of the user's own, outside any project (section 5).
-  *Guarantee.*
+- **It executes nothing and opens no files but its record, its state folder and its live folder.**
+  It talks to one address, the model server, with the agent's requests and its own: the requests for
+  the notes and the lookups of the context window (above). The agent's own key for that server (the
+  `Authorization` header) is passed on, and never written to the record, the state files or the
+  views. A record, state file, view or message it creates is readable by its owner only, and so are
+  the folders of the live folder (where the system has such permissions); by default all of them
+  lie in a folder of the user's own, outside any project (section 5). Of the live folder it reads
+  the inboxes only. *Guarantee.*
 - **Every decision goes into the record**, one line of JSON per event, and each clear, each refusal
   of the model server, each change of the limit and each warning also onto the console, as one line
   without the notes (section 5).
@@ -301,6 +325,7 @@ OpenCode that do so.
 | `SMALL_HOURS_PASS`, `--pass` | Leave it, unless the agent needs another of the model server's requests | What is forwarded unchanged besides chat completions: entries separated by commas, each a path with `GET` or `POST` before it (`GET` when none is given). The default is `GET /v1/models, GET /models, GET /props, GET /health`. A list of your own replaces it, so include again those you still need. `*` forwards every GET and POST request; an empty value, none. When an agent stops on a 404 that names this setting, the record's `not passed on` line says which request it was; add it only if it changes nothing on the model server. |
 | `SMALL_HOURS_LOG`, `--log` | Leave it, or a file outside the workspace | When not set, the record goes to `small-hours/small-hours.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and macOS, and under `%LOCALAPPDATA%` on Windows: on Linux and macOS in a folder with mode 0700 and a file with mode 0600, on Windows with the permissions of `%LOCALAPPDATA%` (by default the user account and the system's administrators). It holds the notes verbatim, and the notes quote what the model read: inside the project the agent could read it, and one `git add -A` would publish it. |
 | `SMALL_HOURS_STATE`, `--state` | Leave it: the folder `small-hours-sessions` beside the record. `off` keeps no state | A file per session, written after every request and every clear and read back at startup, so that a restart loses no session's position or notes. Like the record, the files hold the notes verbatim, and each session's first message too: keep them where the agent cannot read them. On Linux and macOS the folder gets mode 0700 and the files 0600. A file unused for 30 days is deleted at startup. |
+| `SMALL_HOURS_LIVE`, `--live` | Leave it: the folder `small-hours-live` beside the record. `off` writes no view and takes no messages | A folder per session, with its view (`view.txt`) and its inbox (`inbox/`). `small-hours watch` and `small-hours tell` find it the way Small Hours does: run them where it runs, with the same `SMALL_HOURS_LOG` or `SMALL_HOURS_LIVE` in the environment, or give them `--live FOLDER` (for a Small Hours started with `--log` or `--live`, always). A view holds what the tools returned and what the model wrote, and an inbox steers its session: keep the folder where the agent can neither read nor write it. On Linux and macOS its folders get mode 0700 and its files 0600. A session's folder unused for 30 days is deleted at startup. |
 | `SMALL_HOURS_KEEPALIVE`, `--keepalive` | 10 by default. `0` sends none | Seconds between the lines a streaming agent receives while its request waits for the notes. An agent whose event-stream reader does not skip comment lines (lines that begin with a colon) needs `0`, and then a timeout longer than the notes take. |
 | `SMALL_HOURS_SESSION_HEADER`, `--session-header` | Leave it, unless two sessions at once may begin with the same first message | Small Hours reads the header `X-Small-Hours-Session` where a request carries one: requests with different values never share a context. Where the agent can be set to send a header of its own (look for headers in its provider settings), give each job its own value. Where a front end already sends a header that names its chat, put that header's name here. An empty value reads none. |
 | `SMALL_HOURS_TRIES`, `--tries` | 3 by default | Attempts to obtain the notes before the agent's request is forwarded without a clear. A request for the notes that does not fit the window does not count: it is sent again smaller. |
@@ -397,16 +422,21 @@ a test that asserts nothing), and prints why it fails.
   the same folder with the same task prompt: the checks tell it where it is.
 - **It keeps nothing of the conversation.** After a clear the details are gone. What the agent did
   not put in its notes or in a file, it no longer has.
-- **It carries only the task prompt across clears.** It is made for one-shot jobs. What you type
-  later in the same session reaches the model once, and no code carries it across a clear: the
-  model is told to put it in its notes, and that is a hope, not a guarantee.
+- **It carries only the task prompt, and the messages sent with `small-hours tell`, across clears.**
+  It is made for one-shot jobs. What you type into the agent later in the same session reaches the
+  model once, and no code carries it across a clear: the model is told to put it in its notes, and
+  that is a hope, not a guarantee. To correct a running job, use `small-hours tell` (section 5).
+- **It does not interrupt the model.** A message sent with `small-hours tell` waits for the agent's
+  next request: the response being written, and the command the agent runs, finish first. A
+  session whose agent has stopped takes in no more messages.
 - **It does not make the notes good.** That they are written is the code's part; how good they are
   shows only in what the agent does next. They cannot come without a next step (both fields are
   required); whether it is the right one is the model's choice.
 - **It does not tell the agent what it read before.** After a clear the agent reads files again: in
   the tested long jobs it read most of its files more than once.
 - **It does not stop a session that goes in circles.** A session that keeps reading the same files
-  runs until its time is up or you stop it.
+  runs until its time is up or you stop it. The view shows it, and a message can turn it (section
+  5); nothing does either by itself.
 - **It does nothing about pictures.** A picture a tool returns stays in the requests until the next
   clear. The estimate leaves pictures out, so a picture's tokens reach it only through the next
   count: a request that adds a large picture can pass the limit before the context counts as full.
@@ -423,16 +453,19 @@ a test that asserts nothing), and prints why it fails.
   environment (section 2, "Deployment"); without one, supervise it.
 - **It keeps no secrets.** The record holds the model's notes verbatim, and with them whatever the
   model took from the files it read; the state files hold the notes too, and each session's first
-  message. That is why by default both lie outside the workspace and, on Linux and macOS, only their
-  owner can read them. Treat them like the work itself.
-- **It does not trim the record.** The record grows by a line per event for as long as Small Hours
-  runs. Small Hours opens it only for the moment of each write, so it can be moved or deleted at any
-  time: the next line starts a new file.
+  message; the views hold what the tools returned and what the model wrote. That is why by default
+  all of them lie outside the workspace and, on Linux and macOS, only their owner can read them.
+  Treat them like the work itself.
+- **It does not trim the record or the views.** The record grows by a line per event for as long as
+  Small Hours runs, and a view for as long as its session does. Small Hours opens the record only
+  for the moment of each write, and a view only while a request of its session is served, so either
+  can be moved or deleted at any time: what comes next starts a new file.
 
 ## 5. How to see that it works
 
 At startup, Small Hours prints one line: its version, where it listens, the model server, the limit,
-the cap on tool results, what it forwards besides chat completions, its record and its state folder.
+the cap on tool results, what it forwards besides chat completions, its record, its state folder and
+its live folder.
 While it runs, it prints a line for each clear (the session, the clear's number, and how many
 messages and tokens it replaced), each refusal of the model server (in the server's words, at most
 200 characters), each change of a model's limit, and each warning: notes that did not come, a
@@ -447,17 +480,23 @@ followed by `-2`, and so on.
 
 | Line | Means | Look for |
 |---|---|---|
-| `start` | Small Hours started, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit came from: `SMALL_HOURS_LIMIT`, `--limit`, or the window the model server reported (`window`, and `window_at`: where it was read). A model's own limit can differ: see `window`. `state` is the state folder, or `off`; `keepalive` and `timeout` are in seconds. |
+| `start` | Small Hours started, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit came from: `SMALL_HOURS_LIMIT`, `--limit`, or the window the model server reported (`window`, and `window_at`: where it was read). A model's own limit can differ: see `window`. `state` is the state folder, or `off`, and `live` the live folder, or `off`; `keepalive` and `timeout` are in seconds. |
 | `state` | The sessions read back from the state folder at startup. | `restored`: how many; after a restart in the middle of a job, at least the one that was running. `deleted`: files unused for 30 days, pieces of files whose writing never finished, and sessions beyond the number kept (section 1). |
 | `state unreadable` | A file in the state folder that is not a session state Small Hours can read. | `file` and `why`. It is left where it is; the session it stood for starts afresh. |
 | `state not saved` | A session's state could not be written. | `why`: a full disk, or a folder whose permissions changed. The session continues; a restart before its next request would not find its position. |
 | `window` | Small Hours asked the model server for a model's context window, after the model's first response. Once per model. | `model`, `window` and `limit`: the limit that model's sessions get. `at` is where the server reported the window; where it reported none, `window` is null and `why` says why not. `was` appears where the limit changed: a limit set at or above the window was lowered, or, with none set, the model's own window gave another limit than the one at startup. |
-| `request` | One request of the agent was forwarded and answered. | `status` 200. `tokens`: the context after the response. `messages` and `bytes_in` grow for the whole session (the agent's own history); `sent_messages` and `bytes_sent` drop at every clear. `full: true` means the notes are requested at the next request. `estimate`: the tokens estimated from the request's size before it was forwarded (none on a session's first request); `prompt`: what the model server counted for the request that was sent. Where nothing was cleared at that request, the two can be compared: that is how close the estimate comes with your model. `keepalive`: how many keep-alive lines the agent received while it waited. `usage_dropped`: the chunk with only the count was withheld from an agent that did not ask for it. `error_in_stream`: an error that reached the agent as the stream's last event, in the model server's words. |
+| `live` | The live folder, at startup. | `deleted`: the folders of sessions unused for 30 days. |
+| `live not kept` | A session's folder in the live folder could not be made. | `why`. The session continues without a view, and takes no messages. |
+| `told` | A message sent with `small-hours tell` went into the session. | `text` holds it verbatim, `id` is its number in the session, `n` the request it went in with. `cut_from`: it was longer than 4,000 characters and was cut there. |
+| `told moved` | The agent took back the message after which a message sent in stood. | It now stands at the end of the history (`to`). |
+| `told empty` | A file in the inbox held nothing but spaces. | It was removed. |
+| `told not removed` | A message went into the session, but its file could not be removed from the inbox. | `why`. It does not go in twice: the session's state names its file. |
+| `request` | One request of the agent was forwarded and answered. | `status` 200. `tokens`: the context after the response. `messages` and `bytes_in` grow for the whole session (the agent's own history); `sent_messages` and `bytes_sent` drop at every clear. `full: true` means the notes are requested at the next request. `estimate`: the tokens estimated from the request's size before it was forwarded (none on a session's first request); `prompt`: what the model server counted for the request that was sent. Where nothing was cleared at that request, the two can be compared: that is how close the estimate comes with your model. `keepalive`: how many keep-alive lines the agent received while it waited. `usage_dropped`: the chunk with only the count was withheld from an agent that did not ask for it. `error_in_stream`: an error that reached the agent as the stream's last event, in the model server's words. `told_new`: messages sent in that went into the session with this request; `told_in`: messages sent in that the request carried as messages of their own (none after a clear, whose handoff holds them). |
 | `request` with `place` | How the position of the last clear was found in the agent's history. | `nothing replaced yet` before the first clear, `found` after it. `found (N of the M messages replaced had changed their content)` is an agent that prunes its history: harmless. **`moved back`** or **`began again`** means the agent changed its history itself: its built-in compaction is probably still on. |
 | `request` with `cleared` | The notes were requested at this request. | `full_by` says what found the full context: `estimate` (the request's size, before it was forwarded) or `count` (the previous response). `true`: the context was cleared, with new notes or without them (the `clear` line says which). `false` means the attempts brought no notes: read the `notes` lines before it. |
 | `request` with `refused` | The model server rejected the agent's request. | `room: true`: it did not fit the window; the notes were requested, the context cleared (`cleared: true`), the request sent again, and `status` is what came back then. `room: false`: another error, which reached the agent as it came; `error` holds the model server's words. |
 | `notes` | One attempt at the request for the notes. | `ok: true` at `try` 1. With `ok: false`, `called` names what the model called instead and `finish` how its response ended. `room: true` marks a request that did not fit the window (`error`: the model server's words); `cut` 1 or 2 is a smaller form of it (section 1). `secs` is what a clear costs: half a minute to two minutes in the tested configuration (README). |
-| `clear` | The context was cleared. | `tokens_before` is the last count before it: below the limit where the estimate found the full context (the request's own size was over it) or where a single step took the history past the window, a little over it where the count found it. `handoff_chars` is the size of what went in its place, the task and the notes. `notes` holds the notes themselves. `fresh_notes: false` is a clear without new notes: `why` says why, `notes_from_clear` which clear's notes went with it. Many of these mean that single steps add more than the window holds. |
+| `clear` | The context was cleared. | `tokens_before` is the last count before it: below the limit where the estimate found the full context (the request's own size was over it) or where a single step took the history past the window, a little over it where the count found it. `handoff_chars` is the size of what went in its place, the task and the notes. `notes` holds the notes themselves. `fresh_notes: false` is a clear without new notes: `why` says why, `notes_from_clear` which clear's notes went with it. Many of these mean that single steps add more than the window holds. `told_handed_over`: the messages sent in that the handoff carries; `told_left_out`: older ones left out for room. |
 | `cap` | A tool result was cut, once per result. | `chars` is what the tool returned, `kept` what was forwarded. Many of these: the task prompt should tell the agent to read in pieces. |
 | `left alone` | A clear could not help this conversation, and it continues without Small Hours' memory management. | It should not appear. `why` says which case: the task prompt is too large for the limit, or the task and the notes fill the context by themselves. |
 | `count stopped` | A request grew by 2,000 bytes or more, and the model server counted no more tokens than for the request before: it may be dropping the oldest messages to make the request fit. Once per session; nothing is changed. | `bytes_before` and `bytes`, `prompt_before` and `prompt`, and `limit`. Set the limit to about three quarters of the window the server really has. |
@@ -487,6 +526,51 @@ the agent a job of ten minutes: a `notes` line with `ok: true` and a `clear` mus
 `request` lines after it must say `place: found`. A small limit is a few thousand tokens above what
 the session's first request takes (`tokens` in the first `request` line: in testing, about 5,600
 with Pi and 9,500 with OpenCode). Limits of 8,192 and 12,288 worked for such a check.
+
+### Following a session, and correcting it
+
+Run these where Small Hours runs, with its settings: they find the live folder the way Small Hours
+does, or take `--live FOLDER`.
+
+```
+small-hours sessions          # the sessions, the one used last first: last request, messages waiting, the task's first line
+small-hours watch             # the view of the session used last: its last 4,000 characters, then what comes (Ctrl+C ends it)
+small-hours watch --session 3f2a --chars 0 --no-follow     # all of one session's view, once
+small-hours tell "Step 4 asks for tests of the parser, not a new parser. Leave parser.py as it is."
+small-hours tell - < message.txt                           # a longer message, from a file or a pipe
+```
+
+`--session` takes a session's name, as the record and `sessions` give it, or the beginning of
+one. `tell` says which session it wrote to and how its task begins, and warns when that session's
+last request is more than ten minutes old: its agent may have stopped, and a message waits in the
+inbox until a request comes. A message holds at most 4,000 characters; `tell` refuses a longer one,
+and an empty one.
+
+With the agent's next request, the model receives the message as a user message after the result
+of the last tool call:
+
+```
+[A message from the user, sent while you were working:]
+
+Step 4 asks for tests of the parser, not a new parser. Leave parser.py as it is.
+```
+
+It stands at that place in every request up to the next clear, and every clear after it hands it
+over at the end of its message, after the next step:
+
+```
+MESSAGES FROM THE USER, sent while you worked, word for word and oldest first. They count over the next action above: where one asks for something else, do what it asks; where two of them differ, the later one counts:
+[sent at 14:05] Step 4 asks for tests of the parser, not a new parser. Leave parser.py as it is.
+```
+
+A message is worth sending when the view shows the model reading the same files again and again,
+undoing its own work, or working on something the task does not ask for. Write it as an instruction
+that holds for the rest of the job: it comes back at every clear. A program can do what a person
+does: read `view.txt`, and put a message into the session's `inbox` the way `small-hours tell` does,
+as a file whose name ends in `.txt`, written under another name and then renamed, so that Small
+Hours never reads half of one. Messages are taken in the order of their file names.
+
+### The tests
 
 The tests need no model: `python3 -I tests/test_small_hours.py`. They start Small Hours against a
 stub model server (`tests/canned-model.py`) and need nothing outside this folder. Their files go
@@ -518,5 +602,7 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
   synthetic job only; LM Studio and vLLM nothing but the stub model server of the tests, which
   answers as their documentation and error messages describe), a third agent, a job of more than two
   hours, a person typing in the middle, two sessions at once, an agent that returns pictures. A
-  restart in the middle of a job and the keep-alive lines have been tested against the stub model
-  server of the tests only, not yet with Pi, OpenCode and a real model.
+  restart in the middle of a job, the keep-alive lines, and the views and messages of `small-hours
+  watch` and `small-hours tell` have been tested against the stub model server of the tests only, not
+  yet with Pi, OpenCode and a real model: whether a model keeps to such a message through a job is
+  not yet known.

@@ -41,9 +41,11 @@ finds its position in each one.
 It also caps long tool results, makes room when a request does not fit the context window, keeps a
 waiting agent's stream open, keeps each session's state in a file so that a restart loses nothing,
 forwards only chat completions and the requests SMALL_HOURS_PASS lists, and writes a record of
-every decision. README.md says what it does and how to set it up; USING-SMALL-HOURS.md covers each
-behaviour, each setting and how to read the record. What the model writes into its notes is the
-model's; everything else here is code.
+every decision. A person (or a program) can follow a session as it goes (small-hours watch) and send
+it a message (small-hours tell): the message goes into the session's next request, stays there, and
+is handed over at every clear, word for word. README.md says what it does and how to set it up;
+USING-SMALL-HOURS.md covers each behaviour, each setting and how to read the record. What the model
+writes into its notes is the model's; everything else here is code.
 
 Standard library only, Python 3.9 or later. It listens on loopback unless told otherwise, and talks
 to one address.
@@ -56,6 +58,7 @@ which --help prints, lists each with its default. Each clear, each refusal of th
 change of the limit and each warning is also a line on the console, without the notes.
 """
 import argparse
+import codecs
 import datetime
 import hashlib
 import http.client
@@ -64,6 +67,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import socketserver
 import sys
@@ -78,7 +82,7 @@ except ImportError:
     fcntl = None
     import msvcrt           # the same on Windows
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # ---- the settings ---------------------------------------------------------------------------------
 # Read from the environment when the file is loaded, and again in main() where the command line gives
@@ -101,6 +105,8 @@ OPTIONS = (
                                          "on Windows under %LOCALAPPDATA%]"),
     ("--state", "SMALL_HOURS_STATE", "FOLDER", "the folder that holds each session's state; off for none "
                                                "[small-hours-sessions, beside the record]"),
+    ("--live", "SMALL_HOURS_LIVE", "FOLDER", "the folder that holds each session's view and inbox (small-hours watch, "
+                                             "small-hours tell); off for none [small-hours-live, beside the record]"),
     ("--session-header", "SMALL_HOURS_SESSION_HEADER", "NAME", "the request header that names a session; empty for none "
                                                                "[X-Small-Hours-Session]"),
     ("--tries", "SMALL_HOURS_TRIES", "N", "attempts to obtain the notes [3]"),
@@ -215,6 +221,12 @@ def default_state():
 STATE_FORMAT = 1                        # the shape of a state file; a file of another shape is not read
 STATE_DAYS = 30                         # a session not used for this many days is deleted at the start
 
+
+def default_live():
+    """Where each session's view and inbox are kept when SMALL_HOURS_LIVE is not set: a folder beside the record."""
+    return os.path.join(os.path.dirname(os.path.abspath(LOG)), "small-hours-live")
+
+
 # The requests other than chat completions that go on to the model server. Nothing else of a model
 # server's API is reached through the proxy: Ollama's, for one, downloads, uploads and deletes models
 # on request.
@@ -256,7 +268,7 @@ def read_settings():
     (GIVEN), else from the environment. Run when the file is loaded, and by main() once more where the
     command line gives any."""
     global ADDR, PORT, UP_HOST, UP_PORT, LIMIT, LIMIT_GIVEN, LOG, LOG_GIVEN, SESSION_HEADER, TRIES, TIMEOUT
-    global ALWAYS, RESULT_CHARS, KEEPALIVE, STATE, PASS
+    global ALWAYS, RESULT_CHARS, KEEPALIVE, STATE, LIVE, PASS
     del SETTING_ERRORS[:]
     ADDR = setting("SMALL_HOURS_ADDR", "127.0.0.1")
     PORT = setting("SMALL_HOURS_PORT", 8098, whole(1, 65535))
@@ -274,6 +286,8 @@ def read_settings():
     KEEPALIVE = setting("SMALL_HOURS_KEEPALIVE", 10.0, seconds(True))
     state_at = setting("SMALL_HOURS_STATE", "")
     STATE = None if state_at.lower() == "off" else (state_at or default_state())    # None: no state is kept
+    live_at = setting("SMALL_HOURS_LIVE", "")
+    LIVE = None if live_at.lower() == "off" else (live_at or default_live())    # None: no view is written, no message taken
     try:
         PASS = pass_list(raw_setting("SMALL_HOURS_PASS", DEFAULT_PASS))
     except ValueError as e:
@@ -576,9 +590,15 @@ class Conversation:
         self.capped = set()         # the results of tools that the record names as cut already
         self.gone = False           # taken out of the table (drop): its state is no longer written
         self.dropping = False       # the record has said that the model server's count stopped growing (serve)
+        self.told = []              # the messages sent in (small-hours tell): id, time, text, the file it came in
+        self.placed = []            # where those since the last clear stand in the agent's history (told_into)
+        self.watched = 0            # how many messages of the agent's history the view has shown
+        self.live_failed = False    # its folder in SMALL_HOURS_LIVE could not be made (the record said so once)
 
     def forget(self):
         self.ids, self.bones, self.handoff, self.notes, self.next, self.noted, self.full = [], [], None, "", "", 0, False
+        self.told, self.placed = [], []     # a session that begins again begins without them too
+        self.watched = 0                    # and its view shows it begin again, with its task
 
 
 def common(a, b):
@@ -641,6 +661,8 @@ def drop(conv):
         made.pop(conv.table_key, None)      # none is left under its name, and no file of one either
     conv.gone = True
     drop_state(conv)
+    if LIVE is not None:
+        shutil.rmtree(os.path.join(LIVE, conv.key), ignore_errors=True)    # its view and inbox go with it
 
 
 # ---- each session's state, in a file of its own ---------------------------------------------------
@@ -651,6 +673,9 @@ def drop(conv):
 # the notes word for word, as the record holds the notes.
 STATE_FIELDS = ("task", "seen", "used", "ids", "bones", "handoff", "notes", "next", "noted", "tokens", "rate_bytes",
                 "rate_tokens", "base", "alone", "full", "clears", "requests")
+# The messages sent in and the view's place: written as well, and read where they are there (a file
+# written before they were has none, and its session goes on without them).
+LIVE_FIELDS = ("told", "placed", "watched")
 STATE_NAME = re.compile(r"[0-9a-f]{16}(?:-[0-9]+)?")
 
 
@@ -666,7 +691,7 @@ def save(conv):
         return
     obj = {"format": STATE_FORMAT, "version": __version__, "key": conv.key, "table_key": conv.table_key,
            "made": made.get(conv.table_key, 1), "capped": sorted(conv.capped)}
-    obj.update((name, getattr(conv, name)) for name in STATE_FIELDS)
+    obj.update((name, getattr(conv, name)) for name in STATE_FIELDS + LIVE_FIELDS)
     data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
     path = state_path(conv.key)
     part = "%s.%d.part" % (path, os.getpid())
@@ -714,10 +739,20 @@ def state_from(obj, name):
             and (obj.get("base") is None or number("base"))
             and isinstance(obj.get("alone"), bool) and isinstance(obj.get("full"), bool)):
         raise ValueError("a field is missing or of the wrong kind")
+    told, placed, watched = obj.get("told", []), obj.get("placed", []), obj.get("watched", 0)
+    ids = [m.get("id") for m in told if isinstance(m, dict)]
+    if not (isinstance(told, list) and all(isinstance(m, dict) and isinstance(m.get("id"), int) and isinstance(m.get("t"), str)
+                                           and isinstance(m.get("text"), str) and isinstance(m.get("file", ""), str) for m in told)
+            and isinstance(placed, list) and all(isinstance(p, dict) and p.get("id") in ids and isinstance(p.get("at"), int)
+                                                 and not isinstance(p.get("at"), bool) and p["at"] >= 0
+                                                 and isinstance(p.get("after"), str) for p in placed)
+            and isinstance(watched, int) and not isinstance(watched, bool) and watched >= 0):
+        raise ValueError("a field is missing or of the wrong kind")
     conv = Conversation(obj["key"], obj["task"], obj["table_key"])
     for field in STATE_FIELDS:
         setattr(conv, field, obj[field])
     conv.capped = set(obj["capped"])
+    conv.told, conv.placed, conv.watched = told, placed, watched
     return conv, obj["made"]
 
 
@@ -787,6 +822,277 @@ def lock_state(wait=3.0):
                 os.close(fd)
                 raise
             time.sleep(0.2)
+
+
+# ---- following a session, and messages sent in ----------------------------------------------------
+# Each session has a folder of its own in SMALL_HOURS_LIVE, named by its key as its state file is:
+#   view.txt  the session as it goes, for a person to read along (small-hours watch): what the tools
+#             handed back, and what the model writes (its thinking, its text, its calls of tools) as the
+#             model server streams it. A long result is shown in part; the agent has it whole.
+#   inbox/    a message put here (small-hours tell: a file NAME.txt) goes into the session's next
+#             request, after what the tools handed back, as a message of the user's. The agent is not
+#             asked and not told. From then on the message stands at that place in every request, as if
+#             the agent had sent it; at a clear it is handed over with the task and the notes, word for
+#             word (the newest TOLD_MOST characters of such messages), and at every clear after that.
+# Of the folder only the inbox is read; the view is for people.
+TOLD_HEAD = "[A message from the user, sent while you were working:]"
+TOLD_KEPT = (" The messages from the user that are marked as sent while you were working are handed back to you after "
+             "the clear as well, word for word: you need not copy them into your notes, and your next action must not go "
+             "against them.")
+TELL_MOST = 4000            # the most characters of one message; a longer one is cut there (the record says so)
+TOLD_MOST = 8000            # the most characters of such messages that a clear hands over, the newest first
+VIEW_RESULT = 2000          # the most characters of one result of a tool that the view shows
+LIVE_COMMANDS = ("sessions", "watch", "tell")
+
+
+def live_folder(conv):
+    """The session's folder in SMALL_HOURS_LIVE, made where it is not there; None where there is none
+    (SMALL_HOURS_LIVE is off, or the folder cannot be made: the record says so once). Its folders are
+    the user's alone: the view holds what the tools read."""
+    if LIVE is None:
+        return None
+    folder = os.path.join(LIVE, conv.key)
+    try:
+        for path in (LIVE, folder, os.path.join(folder, "inbox")):
+            if not os.path.isdir(path):
+                os.makedirs(path, mode=0o700, exist_ok=True)
+        return folder
+    except OSError as e:
+        if not conv.live_failed:
+            conv.live_failed = True
+            log({"event": "live not kept", "conv": conv.key, "folder": folder, "why": e.strerror or type(e).__name__})
+        return None
+
+
+def take_messages(conv, folder):
+    """The messages in the session's inbox that it has not had yet, oldest first: [(file name, text)]. A
+    file whose name ends in .txt is a message; one that is being written has another name until it is
+    whole (small-hours tell)."""
+    inbox = os.path.join(folder, "inbox")
+    try:
+        names = sorted(n for n in os.listdir(inbox) if n.endswith(".txt"))
+    except OSError:
+        return []
+    had = {m.get("file") for m in conv.told}       # taken already, where its file could not be removed then
+    out = []
+    for name in names:
+        if name in had:
+            continue
+        try:
+            with open(os.path.join(inbox, name), "rb") as f:
+                text = f.read(TELL_MOST * 4 + 4096).decode("utf-8", "replace")
+        except OSError:
+            continue
+        out.append((name, text))
+    return out
+
+
+def tell_now(conv, rest, text, name=""):
+    """A message sent in goes into the conversation: from this request on it stands after the last message
+    of `rest`, the agent's history as this request brought it. A message longer than TELL_MOST characters is
+    cut there. (the message as it is kept: its id, its time, its text, its file)"""
+    text = text.strip()
+    m = {"id": conv.told[-1]["id"] + 1 if conv.told else 1,
+         "t": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "text": text[:TELL_MOST], "file": name}
+    if len(text) > TELL_MOST:
+        m["was"] = len(text)
+    conv.told.append(m)
+    conv.placed.append({"id": m["id"], "at": len(rest), "after": bone(rest[-1]) if rest else ""})
+    return m
+
+
+def told_message(m):
+    """A message sent in, as the model reads it."""
+    return {"role": "user", "content": TOLD_HEAD + "\n\n" + m["text"]}
+
+
+def told_into(conv, rest, whole):
+    """(`whole`, what place() made of the agent's history, with each message sent in since the last clear at
+    its place: after the message of the agent's that was its last when the message came; how many). A
+    message whose place the agent took back (its history no longer holds what the message came after)
+    moves to the end of the history, and the record says so."""
+    texts = {m["id"]: m for m in conv.told}
+    conv.placed = [p for p in conv.placed if p["id"] in texts]
+    if not conv.placed:
+        return whole, 0
+    cut = len(conv.ids)
+    for p in conv.placed:
+        at = p["at"]
+        if not (cut <= at <= len(rest) and (at == 0 or bone(rest[at - 1]) == p["after"])):
+            p["at"], p["after"] = len(rest), bone(rest[-1]) if rest else ""
+            log({"event": "told moved", "conv": conv.key, "id": p["id"], "to": len(rest)})
+    out = list(whole)
+    for p in sorted(conv.placed, key=lambda p: (p["at"], p["id"]), reverse=True):
+        out.insert((1 if cut else 0) + p["at"] - cut, told_message(texts[p["id"]]))
+    return out, len(conv.placed)
+
+
+def told_kept(conv):
+    """(the messages sent in that a clear hands over: the newest, up to TOLD_MOST characters, oldest first;
+    how many older ones are left out)."""
+    kept, size = [], 0
+    for m in reversed(conv.told):
+        if kept and size + len(m["text"]) > TOLD_MOST:
+            break
+        kept.insert(0, m)
+        size += len(m["text"])
+    return kept, len(conv.told) - len(kept)
+
+
+def told_lines(conv):
+    """The messages sent in, as a clear hands them over (handoff_text, handoff_without_notes): at the end of
+    its message, after what to do now, word for word, oldest first, each with its time. Nothing where none
+    came. (At the end, because a model that has just been cleared reads what to do now and does it; a line
+    between the notes and that is passed over.)"""
+    kept, left = told_kept(conv)
+    if not kept:
+        return []
+    lines = ["", "MESSAGES FROM THE USER, sent while you worked, word for word and oldest first. They count over the "
+                 "next action above: where one asks for something else, do what it asks; where two of them differ, the "
+                 "later one counts:"]
+    if left:
+        lines.append("[%d older message%s left out here, for room]" % (left, "" if left == 1 else "s"))
+    return lines + ["[sent at %s] %s" % (m["t"][11:16], m["text"]) for m in kept]
+
+
+# Control characters but the tab and the line end, and the marks that turn the direction of text: in a
+# terminal they move the cursor, rewrite or hide lines, change its title, or show words in another order
+# than they stand in. What a tool returned or the model wrote is never shown with them.
+UNSAFE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
+
+
+def harmless(text):
+    """Text for a terminal: an escape shown as ␛, every other control character (but the tab and the line
+    end) and every mark that turns the direction of text as ·, a line end of two characters as one."""
+    return UNSAFE.sub(lambda m: "␛" if m.group() == "\x1b" else "·", text.replace("\r\n", "\n"))
+
+
+def shortened(text, most, lines=30):
+    """A long text for the view: its beginning and its end, and a line for what is left out between them; at
+    most `lines` lines (of a longer one the first two thirds and the last third of that many), and at most
+    `most` characters."""
+    rows = text.split("\n")
+    if len(rows) > lines:
+        head, tail = rows[:lines * 2 // 3], rows[len(rows) - lines // 3:]
+        text = "\n".join(head + ["[... %d lines left out of the view ...]" % (len(rows) - len(head) - len(tail))] + tail)
+    if len(text) <= most:
+        return text
+    head, tail = text[:most * 2 // 3], text[len(text) - most // 3:]
+    return "%s\n[... %d characters left out of the view ...]\n%s" % (head, len(text) - len(head) - len(tail), tail)
+
+
+class View:
+    """A session's view.txt, open while one request of the session is served (SMALL_HOURS_LIVE). Written as
+    the request goes, every piece made harmless for a terminal first; never read back. Where it cannot be
+    written, nothing is (the session goes on)."""
+
+    def __init__(self, folder):
+        self.fd, self.kind, self.last = None, None, "\n"
+        try:
+            self.fd = os.open(os.path.join(folder, "view.txt"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError:
+            pass
+
+    def write(self, text):
+        text = harmless(text)
+        if self.fd is None or not text:
+            return
+        data = text.encode("utf-8", "replace")
+        try:
+            while data:
+                data = data[os.write(self.fd, data):]
+        except OSError:
+            self.close()
+            return
+        self.last = text[-1]
+
+    def line(self, text):
+        """A line (or lines) of its own."""
+        self.kind = None
+        self.write(("" if self.last == "\n" else "\n") + text + "\n")
+
+    def request(self, conv, rest):
+        """The head of a request: the session's task where the view shows the session for the first time; then
+        what the agent's history holds that came since the request before (what the tools handed back, what the
+        user wrote). The model's answers were shown as they came."""
+        start = min(conv.watched, len(rest))
+        if conv.watched == 0:
+            self.line("\n=== Small Hours, session %s ===\n[task]\n%s" % (conv.key, shortened(conv.task, 4 * VIEW_RESULT)))
+            start = 1
+        self.line("\n--- request %d, %s ---" % (conv.requests, time.strftime("%H:%M:%S")))
+        names = {}
+        for m in rest:
+            calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+            for c in calls if isinstance(calls, list) else []:
+                fn = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else {}
+                if isinstance(c, dict):
+                    names[str(c.get("id"))] = fn.get("name") if isinstance(fn.get("name"), str) else "a tool"
+        for m in rest[start:]:
+            text = text_of(m)
+            if m.get("role") == "tool":
+                self.line("[result of %s, %d characters]\n%s" % (names.get(str(m.get("tool_call_id")), "a tool"), len(text),
+                                                                  shortened(text, VIEW_RESULT)))
+            elif m.get("role") == "user":
+                self.line("[user]\n" + shortened(text, VIEW_RESULT))
+        conv.watched = len(rest)
+
+    def told(self, m):
+        self.line("[message sent in at %s, put into this request]\n%s" % (m["t"][11:19], m["text"]))
+
+    def part(self, part):
+        """One piece of the model's answer, as the model server sent it: thinking, text, calls of tools."""
+        thinking = next((part[k] for k in ("reasoning_content", "reasoning") if isinstance(part.get(k), str) and part[k]), "")
+        if thinking:
+            self.piece("thinking", "[thinking]", thinking)
+        if isinstance(part.get("content"), str) and part["content"]:
+            self.piece("text", "[text]", part["content"])
+        calls = part.get("tool_calls")
+        for i, call in enumerate(calls if isinstance(calls, list) else []):
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+            name = fn.get("name") if isinstance(fn.get("name"), str) and fn.get("name") else "a tool"
+            index = call.get("index", i)
+            self.piece(("call", index if isinstance(index, int) else i), "[call %s]" % name,
+                       fn.get("arguments") if isinstance(fn.get("arguments"), str) else "")
+
+    def piece(self, kind, head, text):
+        if self.kind != kind:
+            self.line(head)
+            self.kind = kind
+        self.write(text)
+
+    def close(self):
+        if self.fd is not None:
+            if self.last != "\n":
+                try:
+                    os.write(self.fd, b"\n")
+                except OSError:
+                    pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def clean_live():
+    """Deletes the folders in SMALL_HOURS_LIVE of the sessions not used for STATE_DAYS days (by their view), at
+    the start, as their state files go. (how many)"""
+    n, now = 0, time.time()
+    for name in sorted(os.listdir(LIVE)):
+        folder = os.path.join(LIVE, name)
+        if not (STATE_NAME.fullmatch(name) and os.path.isdir(folder)):
+            continue
+        view = os.path.join(folder, "view.txt")
+        try:
+            when = os.path.getmtime(view if os.path.exists(view) else folder)
+        except OSError:
+            continue
+        if now - when > STATE_DAYS * 86400:
+            shutil.rmtree(folder, ignore_errors=True)
+            n += 1
+    return n
 
 
 def place(conv, rest):
@@ -860,7 +1166,7 @@ def handoff_text(conv):
             "- A file you wrote and a check that fails are progress.",
             "- When everything the task asks for is done, do not look for more to do: %s." % STOP,
         ]
-    return "\n".join(lines)
+    return "\n".join(lines + told_lines(conv))
 
 
 def handoff_without_notes(conv):
@@ -886,7 +1192,7 @@ def handoff_without_notes(conv):
         "- A file you wrote and a check that fails are progress.",
         "- When everything the task asks for is done, do not look for more to do: %s." % STOP,
     ]
-    return "\n".join(lines)
+    return "\n".join(lines + told_lines(conv))
 
 
 def notes_view(view, level):
@@ -948,6 +1254,7 @@ class Answer:
         self.usage = None
         self.calls = {}
         self.finish = None
+        self.view = None            # the session's view, which gets every piece of the answer as it comes (View)
         self.done = False
         self.bytes = 0
         self.status = None
@@ -996,6 +1303,8 @@ class Answer:
             if not isinstance(choice, dict):
                 continue
             part = choice.get("delta") or choice.get("message")
+            if self.view is not None and isinstance(part, dict):
+                self.view.part(part)
             calls = part.get("tool_calls") if isinstance(part, dict) else None
             for call in calls if isinstance(calls, list) else []:
                 if not isinstance(call, dict):
@@ -1167,6 +1476,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     keepalive = None        # this request's keep-alive lines, once they were started (KeepAlive)
     head_sent = False       # the head of a streamed answer went to the tool before the model server's answer came
     relayed = None          # the type of the model server's answer, once its head went to the tool (call)
+    watching = None         # the session's view while this request is served (View), where it has one
 
     def log_message(self, fmt, *args):
         pass
@@ -1293,6 +1603,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         (UsageFilter). Where the head of the answer went to the tool already (KeepAlive), the model
         server's answer follows it, and a refusal goes as the stream's last event."""
         answer = Answer()
+        answer.view = self.watching if relay else None      # an answer the agent gets is shown as it comes
         conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=TIMEOUT)
         try:
             conn.request("POST", self.path, body=data, headers=self.headers_on(data, stream))
@@ -1389,7 +1700,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.not_passed_on("GET")
 
     def do_POST(self):
-        self.keepalive, self.head_sent, self.relayed = None, False, None
+        self.keepalive, self.head_sent, self.relayed, self.watching = None, False, None, None
         try:
             raw = self.read_body()
         except Refuse as e:
@@ -1435,6 +1746,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                           "on it" % type(e).__name__}})
             finally:
                 self.quiet()
+                if self.watching is not None:
+                    self.watching.close()
                 save(conv)
 
     def ask_notes(self, conv, req, system, view, level=0):
@@ -1464,7 +1777,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         while True:
             attempt += 1
             t0 = time.time()
-            body["messages"] = system + shown + [{"role": "user", "content": NOTES_ASK}] + strays
+            body["messages"] = system + shown + [{"role": "user", "content": NOTES_ASK + (TOLD_KEPT if conv.told else "")}] + strays
             data = json.dumps(body, separators=(",", ":")).encode()
             answer = self.call(data, True, relay=False)
             got = notes_from(answer) if answer.status == 200 else None
@@ -1509,9 +1822,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conv.noted = conv.clears
         conv.handoff = {"role": "user", "content": handoff_text(conv) if got else handoff_without_notes(conv)}
         conv.full = False
+        conv.placed = []        # the messages sent in are in the handoff now, word for word (told_lines)
         entry = {"event": "clear", "conv": conv.key, "clear": conv.clears, "replaced": len(rest), "tokens_before": conv.tokens,
                  "handoff_chars": len(conv.handoff["content"]), "fresh_notes": bool(got)}
         entry.update({"notes": conv.notes} if got else {"why": why, "notes_from_clear": conv.noted or None})
+        kept, left = told_kept(conv)
+        if kept:
+            entry.update({"told_handed_over": len(kept), **({"told_left_out": left} if left else {})})
         log(entry)
         if got:
             say("session %s: clear %d: %d messages (%d tokens at the last count) replaced by the task and the model's notes"
@@ -1519,8 +1836,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             say("session %s: clear %d without fresh notes (%s): %d messages (%d tokens at the last count) replaced by the task%s"
                 % (conv.key, conv.clears, why, len(rest), conv.tokens, " and the notes of clear %d" % conv.noted if conv.noted else ""))
+        if self.watching is not None:
+            self.watching.line("\n--- clear %d: from here on the task, %s stand for the %d messages before ---" % (
+                conv.clears, "the notes and the next step" if got else "no fresh notes (%s)" % why, len(rest)) + (
+                "\n[notes]\n%s\n[next]\n%s" % (conv.notes, conv.next) if got else ""))
         save(conv)              # the notes are kept at once, whatever becomes of the tool's request
         return [conv.handoff]
+
+    def take_told(self, conv, rest, folder, record):
+        """The messages put into the session's inbox since its last request go into the conversation (tell_now),
+        and the record holds each word for word. Their files are removed once the session's state holds them,
+        so that a message is neither lost nor put in twice."""
+        got = take_messages(conv, folder)
+        if not got:
+            return
+        new = []
+        for name, text in got:
+            if not text.strip():
+                log({"event": "told empty", "conv": conv.key, "file": name})
+                new.append((name, None))
+                continue
+            m = tell_now(conv, rest, text, name)
+            log({"event": "told", "conv": conv.key, "n": conv.requests, "id": m["id"], "chars": len(m["text"]),
+                 **({"cut_from": m["was"]} if "was" in m else {}), "text": m["text"]})
+            if self.watching is not None:
+                self.watching.told(m)
+            new.append((name, m))
+        record["told_new"] = sum(1 for _, m in new if m is not None)
+        save(conv)
+        for name, _ in new:
+            try:
+                os.remove(os.path.join(folder, "inbox", name))
+            except OSError as e:
+                log({"event": "told not removed", "conv": conv.key, "file": name, "why": e.strerror or type(e).__name__})
 
     def serve(self, conv, req, raw, system, rest):
         t0 = time.time()
@@ -1530,6 +1878,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         record = {"event": "request", "conv": conv.key, "n": conv.requests, "messages": len(rest), "bytes_in": len(raw)}
         whole, how = place(conv, rest)
         record["place"] = how
+        folder = live_folder(conv)
+        if folder is not None:
+            self.watching = View(folder)
+            self.watching.request(conv, rest)
+            self.take_told(conv, rest, folder, record)
+        whole, placed = told_into(conv, rest, whole)
+        if placed:
+            record["told_in"] = placed
         # What a tool handed back, cut to SMALL_HOURS_RESULT_CHARS each. The cut is made anew from the tool's own
         # message at every request and comes out the same, so what the model server has read stays as it
         # was. It is made before the notes are asked for: that request carries the cut results too.
@@ -1547,8 +1903,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record["usage_asked_for"] = True
 
         def body(view):
-            if not conv.ids and not add_usage and not cuts:
-                return raw                      # nothing replaced and nothing cut: the tool's own bytes go on as they came
+            if not conv.ids and not add_usage and not cuts and not placed:
+                return raw                      # nothing replaced, cut or put in: the tool's own bytes go on as they came
             out = dict(req)
             out["messages"] = system + view
             if add_usage:
@@ -1565,11 +1921,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record["estimate"] = guess
         if conv.full or (not conv.alone and guess is not None and guess >= limit):
             record["full_by"] = "count" if conv.full else "estimate"
+            if self.watching is not None:
+                self.watching.line("--- the memory is full (%s tokens by the %s): the notes are asked for ---" % (
+                    conv.tokens if conv.full else guess, "last count" if conv.full else "estimate of this request"))
             self.wait_aloud(stream)
             got, room = self.ask_notes(conv, req, system, whole)
             if got or room:
                 view = self.clear(conv, rest, got, "the request for the notes does not fit into the window, not even in its smallest form")
                 data = body(view)
+                record.pop("told_in", None)     # what was sent in is in the handoff now
             else:
                 say("session %s: the model did not hand over its notes in %d tries; the request goes on as it came, and the "
                     "notes are asked for again at the next request" % (conv.key, TRIES))
@@ -1581,6 +1941,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record["refused"] = {"status": answer.status, "room": room, "bytes_sent": len(data), "error": error_text(answer.kept)}
             say("session %s: the model server refused a request (HTTP %d%s): %s" % (
                 conv.key, answer.status, ", it does not fit into the window: a clear follows" if room else "", error_text(answer.kept)))
+            if self.watching is not None:
+                self.watching.line("[the model server turned the request down (HTTP %d%s): %s]" % (
+                    answer.status, ", it does not fit into the window" if room else "", error_text(answer.kept)))
             if not room:
                 self.send_kept(answer)
             else:
@@ -1591,6 +1954,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 view = self.clear(conv, rest, got, "the tool's request does not fit into the window, and " + (
                     "the request for the notes does not fit, not even in its smallest form" if room else "the model did not hand over its notes"))
                 record["cleared"] = True
+                record.pop("told_in", None)
                 data = body(view)
                 answer = self.call(data, stream, relay=True, drop_usage=add_usage)
         if answer.dropped:
@@ -1599,6 +1963,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record["keepalive"] = self.keepalive.lines
         if answer.error is not None:
             record["error_in_stream"] = answer.error
+            if self.watching is not None:
+                self.watching.line("[the answer ended with an error of the model server's: %s]" % answer.error)
         tokens = answer.tokens()
         if tokens is not None:
             conv.tokens = tokens
@@ -1802,14 +2168,211 @@ class HelpFormat(argparse.RawDescriptionHelpFormatter):
         return textwrap.wrap(" ".join(text.split()), width, break_on_hyphens=False)
 
 
+# ---- small-hours sessions, small-hours watch, small-hours tell -------------------------------------------
+def ago(seconds):
+    """A span of time in a few words: 40 s, 12 min, 3 h 5 min, 2 days."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%d s" % seconds
+    if seconds < 3600:
+        return "%d min" % (seconds // 60)
+    if seconds < 86400:
+        return "%d h %d min" % (seconds // 3600, seconds % 3600 // 60)
+    return "%d days" % (seconds // 86400)
+
+
+def live_sessions(live):
+    """The sessions that have a folder in `live`, the one used last first: [(key, when its view was last
+    written, how many messages wait in its inbox, its task's first line)]."""
+    out = []
+    try:
+        names = os.listdir(live)
+    except OSError:
+        return out
+    for name in names:
+        folder = os.path.join(live, name)
+        if not (STATE_NAME.fullmatch(name) and os.path.isdir(folder)):
+            continue
+        view = os.path.join(folder, "view.txt")
+        try:
+            when = os.path.getmtime(view if os.path.exists(view) else folder)
+        except OSError:
+            continue
+        try:
+            waiting = sum(1 for n in os.listdir(os.path.join(folder, "inbox")) if n.endswith(".txt"))
+        except OSError:
+            waiting = 0
+        task = ""
+        try:
+            with open(view, "rb") as f:
+                head = f.read(16384).decode("utf-8", "replace").split("\n")
+            if "[task]" in head:
+                task = next((l.strip() for l in head[head.index("[task]") + 1:] if l.strip()), "")
+        except OSError:
+            pass
+        out.append((name, when, waiting, task))
+    return sorted(out, key=lambda s: s[1], reverse=True)
+
+
+def tell_file(live, key, text):
+    """Puts a message into the inbox of the session `key`: written under another name, then given its own,
+    so that Small Hours never reads half of it. Run as root, the file is given to the user the inbox belongs
+    to, so that a Small Hours that runs as another user can read and remove it. (the file's name)"""
+    inbox = os.path.join(live, key, "inbox")
+    name = "%.6f-%d-%s.txt" % (time.time(), os.getpid(), os.urandom(3).hex())     # the names sort by time
+    part = os.path.join(inbox, name[:-len(".txt")] + ".part")
+    data = text.encode("utf-8")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
+    if getattr(os, "geteuid", lambda: None)() == 0:
+        st = os.stat(inbox)
+        os.chown(part, st.st_uid, st.st_gid)
+    os.replace(part, os.path.join(inbox, name))
+    return name
+
+
+def emit(text):
+    """Text of a view to the console, made harmless once more (a view is written so; this holds for one that
+    was changed by someone else too), in UTF-8."""
+    data = harmless(text).encode("utf-8", "replace")
+    out = getattr(sys.stdout, "buffer", None)
+    if out is not None:
+        out.write(data)
+        out.flush()
+    else:
+        sys.stdout.write(data.decode("utf-8", "replace"))
+        sys.stdout.flush()
+
+
+def live_main(argv):
+    """small-hours sessions, small-hours watch, small-hours tell. (the exit code)"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")       # a task's words in any script, on any console
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(
+        prog="small-hours", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Follow a session of Small Hours as it goes, and send it a message. Each works on the folder\n"
+                    "SMALL_HOURS_LIVE (where it is not set: small-hours-live beside the record SMALL_HOURS_LOG),\n"
+                    "as the environment gives them: give it the same variables as the Small Hours that serves the\n"
+                    "session. Where that one was given --live or --log, give the folder with --live.")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    listing = commands.add_parser("sessions", help="the sessions that have a view, the one used last first")
+    watching = commands.add_parser("watch", help="a session's view, as it grows (Ctrl-C ends it)",
+                                   description="Prints the end of a session's view, then what is written to it, as it "
+                                               "comes. Ctrl-C ends it; the session goes on.")
+    telling = commands.add_parser("tell", help="a message into a session's inbox",
+                                  description="Puts a message into a session's inbox. It goes into the session's next "
+                                              "request, after what the tools hand back, as a message of the user's; it "
+                                              "stays there, and every clear hands it over, word for word.")
+    for p in (listing, watching, telling):
+        p.add_argument("--live", help="the folder of the sessions' views and inboxes [SMALL_HOURS_LIVE]")
+    for p in (watching, telling):
+        p.add_argument("-s", "--session", help="the session's key, or its beginning [the session used last]")
+    watching.add_argument("--chars", type=int, default=4000, help="how much of the view's end to print first; 0 for all of it [4000]")
+    watching.add_argument("--no-follow", action="store_true", help="print the end of the view and end")
+    telling.add_argument("message", nargs="+", help="the message (its words); - alone reads it from the standard input")
+    args = parser.parse_args(argv)
+    live = args.live or LIVE
+    if live is None:
+        print("Small Hours: SMALL_HOURS_LIVE is off, so no session has a view or an inbox.", file=sys.stderr)
+        return 2
+    found = live_sessions(live)
+    if args.command == "sessions":
+        if not found:
+            print("No session has a view in %s yet." % live)
+            return 0
+        print("%-18s %-12s %-8s %s" % ("SESSION", "LAST USED", "WAITING", "TASK"))
+        for key, when, waiting, task in found:
+            print("%-18s %-12s %-8d %s" % (key, ago(time.time() - when) + " ago", waiting, harmless(task[:90])))
+        return 0
+    if args.session:
+        hits = [s for s in found if s[0] == args.session] or [s for s in found if s[0].startswith(args.session)]
+        if len(hits) != 1:
+            print("Small Hours: %s in %s." % ("no session is named %r" % args.session if not hits else
+                                              "%r names more than one session" % args.session, live), file=sys.stderr)
+            return 1
+        key, when, waiting, task = hits[0]
+    elif found:
+        key, when, waiting, task = found[0]
+    else:
+        print("Small Hours: no session has a view in %s yet. A session gets one with its first request." % live, file=sys.stderr)
+        return 1
+    if args.command == "tell":
+        text = sys.stdin.read() if args.message == ["-"] else " ".join(args.message)
+        if not text.strip():
+            print("Small Hours: the message is empty.", file=sys.stderr)
+            return 2
+        if len(text.strip()) > TELL_MOST:
+            print("Small Hours: the message has %d characters, and %d go in at most. Put a longer text into a file and "
+                  "name the file in the message." % (len(text.strip()), TELL_MOST), file=sys.stderr)
+            return 2
+        try:
+            tell_file(live, key, text.strip())
+        except OSError as e:
+            print("Small Hours: the message cannot be put into the inbox of session %s in %s (%s)." % (key, live, e.strerror or e),
+                  file=sys.stderr)
+            return 1
+        print("The message is in the inbox of session %s (its task begins: %s)." % (key, harmless(task[:80]) or "?"))
+        print("It goes into the session's next request, after what the tools hand back; small-hours watch shows it there.")
+        if time.time() - when > 600:
+            print("The session's last request came %s ago: a session that has ended takes in no more messages." % ago(time.time() - when))
+        return 0
+    path = os.path.join(live, key, "view.txt")
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    start = max(0, size - args.chars) if args.chars > 0 else 0
+    pos = start
+    text = codecs.getincrementaldecoder("utf-8")(errors="replace")     # a character may come in two reads
+    if size:
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read(size - start)
+        pos = start + len(data)
+        if start:
+            data = data[data.find(b"\n") + 1:]          # from the start of a line
+        emit(text.decode(data))
+    if args.no_follow:
+        return 0
+    try:
+        while True:
+            time.sleep(0.5)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size < pos:
+                pos = 0             # the view was made anew
+                text.reset()
+            if size > pos:
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    data = f.read(size - pos)
+                pos += len(data)
+                emit(text.decode(data))
+    except KeyboardInterrupt:
+        return 0
+
+
 def main():
     """The command small-hours, and python3 small_hours.py: reads the settings, checks them, and serves
-    until it is stopped."""
+    until it is stopped; or, with sessions, watch or tell first, does that (live_main)."""
     global LIMIT                # where it is not set, it is taken from the model server's window here
+    if len(sys.argv) > 1 and sys.argv[1] in LIVE_COMMANDS:
+        sys.exit(live_main(sys.argv[1:]))
     parser = argparse.ArgumentParser(
         formatter_class=HelpFormat,
         description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server\n"
-                    "that keeps one agent job going past the model's context window." % __version__,
+                    "that keeps one agent job going past the model's context window.\n"
+                    "To follow a session and send it a message: small-hours sessions, small-hours watch,\n"
+                    "small-hours tell MESSAGE (each answers --help)." % __version__,
         epilog=SETTINGS_HELP)
     parser.add_argument("--version", action="version", version="small-hours " + __version__)
     for option, name, takes, what in OPTIONS:
@@ -1859,6 +2422,16 @@ def main():
             print("Small Hours: another Small Hours keeps its sessions in %s. Give each one its own SMALL_HOURS_LOG (--log; its "
                   "sessions are kept beside its record), or its own SMALL_HOURS_STATE (--state)." % STATE, file=sys.stderr)
             sys.exit(2)
+    if LIVE is not None:
+        try:
+            os.makedirs(LIVE, mode=0o700, exist_ok=True)          # the folder is the user's alone
+            probe = os.path.join(LIVE, "probe.%d.part" % os.getpid())
+            os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+            os.remove(probe)
+        except OSError as e:
+            print("Small Hours: the sessions' views and inboxes cannot be kept in %s (%s). Set SMALL_HOURS_LIVE (--live) to a "
+                  "folder it can write, or to off." % (LIVE, e.strerror or e), file=sys.stderr)
+            sys.exit(2)
     try:
         server = Server((ADDR, PORT), Handler)
     except OSError as e:
@@ -1868,7 +2441,7 @@ def main():
     try:
         log({"event": "start", "version": __version__, "addr": ADDR, "port": PORT, "upstream": "%s:%d" % (UP_HOST, UP_PORT), "limit": LIMIT,
              "limit_from": limit_from, "tries": TRIES, "always": ALWAYS, "result_chars": RESULT_CHARS, "session_header": SESSION_HEADER,
-             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE, "timeout": TIMEOUT,
+             "pass": pass_shown(PASS), "state": STATE or "off", "live": LIVE or "off", "keepalive": KEEPALIVE, "timeout": TIMEOUT,
              **({"window": window, "window_at": window_at} if window is not None else {})})
     except OSError as e:
         print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG (--log) to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
@@ -1883,9 +2456,13 @@ def main():
             sys.exit(2)
         log({"event": "state", "folder": STATE, "restored": restored, "deleted": deleted})
         kept = "sessions kept in %s (%d restored)" % (STATE, restored)
+    shown = "no views and no inboxes (SMALL_HOURS_LIVE is off)"
+    if LIVE is not None:
+        log({"event": "live", "folder": LIVE, "deleted": clean_live()})
+        shown = "views and inboxes in %s" % LIVE
     print("Small Hours %s on %s:%d, model server %s:%d, full from %d tokens (%s), a tool's result cut to %d characters, "
-          "passed on besides chat completions: %s, record %s, %s"
-          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept), flush=True)
+          "passed on besides chat completions: %s, record %s, %s, %s"
+          % (__version__, ADDR, PORT, UP_HOST, UP_PORT, LIMIT, limit_from, RESULT_CHARS, pass_shown(PASS), LOG, kept, shown), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

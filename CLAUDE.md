@@ -19,8 +19,9 @@ OpenAI-compatible model server. README.md says what it does, USING-SMALL-HOURS.m
   that it touches, and CHANGELOG.md under the next version's heading. A test holds the settings the
   code reads, and their options, to `--help` and to both pages.
 - **The texts the model reads are part of the method:** `NOTES_TOOL`, `NOTES_ASK`, `NOTES_FIRST`, the
-  message that takes the history's place, and the markers of a cut result. Change them only on
-  purpose, and say so in the changelog.
+  message that takes the history's place, the markers of a cut result, and those of a message sent
+  in (`TOLD_HEAD`, `TOLD_KEPT`, `told_lines`). Change them only on purpose, and say so in the
+  changelog.
 - **Tests:** `python3 -I tests/test_small_hours.py` needs no model and no network beyond loopback.
   Every change keeps it passing. A new behaviour gets a check, and the check is shown to fail
   against a copy where that behaviour is broken.
