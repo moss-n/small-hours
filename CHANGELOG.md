@@ -5,6 +5,23 @@ before 1.0.0, a minor version may change a setting or a behaviour.
 
 ## 0.4.0 (2026-12-08)
 
+- **The limit is checked against the model server's context window.** Once a model has answered,
+  Small Hours asks the model server for that model's context window: llama.cpp's server at
+  `/props`, Ollama at `/api/ps`, LM Studio at `/api/v1/models`, vLLM at `/v1/models`. A limit set
+  at or above the window is lowered to three quarters of it, with a line on the console and a
+  `window` event in the record. Before, a limit set too high went unnoticed: Ollama drops the
+  oldest messages, the task first, to make a request fit, so its count never reached such a limit
+  and no clear came. Where `SMALL_HOURS_LIMIT` is not set, each model gets three quarters of its
+  own window, and at startup the window can come from any of the four servers (it was llama.cpp's
+  alone); the `start` event then gives `window` and `window_at`. Where no window is reported, a
+  `count stopped` warning says when a request grew and the server's count did not.
+- **Every setting is an option of the command line as well** (`--upstream`, `--limit`, `--port` and
+  the rest; `--help` lists them beside their variables), and an option wins over its variable.
+- **A line on the console for each clear**, each refusal of the model server, each change of a
+  model's limit and each warning. The notes stay in the record.
+- **LM Studio's refusal of a request that is too long is recognized**, so that Small Hours makes room
+  there as it does with llama.cpp's server.
+- **Example configuration files** for Pi and OpenCode, in `examples/`.
 - **The notes are no longer cut short by the agent's own limits.** The request for the notes carried
   the agent's `max_tokens` (and `max_completion_tokens`, `n_predict`) and its stop sequences. An
   agent that limits its responses to fewer tokens than the notes need had its notes cut off, and

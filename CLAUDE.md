@@ -14,10 +14,10 @@ OpenAI-compatible model server. README.md says what it does, USING-SMALL-HOURS.m
 - **Standard library only, Python 3.9 or later.** No third-party imports in `small_hours.py`,
   `small_hours_try.py` or the tests.
 - **Behaviour and documentation move together.** README.md and USING-SMALL-HOURS.md describe what
-  the code does; the head of `small_hours.py` summarizes it, and `SETTINGS_HELP` (what `--help`
-  prints) lists every setting with its default. A change of behaviour updates each of these that it
-  touches, and CHANGELOG.md under the next version's heading. A test holds the settings the code
-  reads to `--help` and to both pages.
+  the code does; the head of `small_hours.py` summarizes it, and `OPTIONS` (what `--help` prints)
+  lists every setting with its option and its default. A change of behaviour updates each of these
+  that it touches, and CHANGELOG.md under the next version's heading. A test holds the settings the
+  code reads, and their options, to `--help` and to both pages.
 - **The texts the model reads are part of the method:** `NOTES_TOOL`, `NOTES_ASK`, `NOTES_FIRST`, the
   message that takes the history's place, and the markers of a cut result. Change them only on
   purpose, and say so in the changelog.

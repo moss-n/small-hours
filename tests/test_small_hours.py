@@ -442,18 +442,24 @@ BIG = "\n".join("line %d of a long output %s" % (i, "x" * 60) for i in range(1, 
 
 
 def run(steps, limit, **more):
+    """A job of STEPS steps through a proxy with SMALL_HOURS_LIMIT at LIMIT (None: not set), in front of
+    the stand-in. Settings in MORE that begin with CANNED_ go to the stand-in, those that begin with
+    SMALL_HOURS_ to the proxy; "console" in the result is what the proxy printed."""
     work = tempfile.mkdtemp(prefix="small-hours-test-")
     canned_port, proxy_port = free_port(), free_port()
     env = dict(os.environ)
-    procs = [
-        subprocess.Popen([sys.executable, "-I", STAND_IN],
-                         env={**env, "CANNED_PORT": str(canned_port), "CANNED_STEPS": str(steps), "CANNED_LOG": os.path.join(work, "canned.jsonl"),
-                              **{k: v for k, v in more.items() if k.startswith("CANNED_")}},
-                         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
-        subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")],
-                         env={**env, "SMALL_HOURS_PORT": str(proxy_port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % canned_port, "SMALL_HOURS_LIMIT": str(limit),
-                              "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl"), **{k: v for k, v in more.items() if k.startswith("SMALL_HOURS_")}},
-                         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+    console = os.path.join(work, "console.txt")
+    with open(console, "wb") as said:
+        procs = [
+            subprocess.Popen([sys.executable, "-I", STAND_IN],
+                             env={**env, "CANNED_PORT": str(canned_port), "CANNED_STEPS": str(steps), "CANNED_LOG": os.path.join(work, "canned.jsonl"),
+                                  **{k: v for k, v in more.items() if k.startswith("CANNED_")}},
+                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+            subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")],
+                             env={**env, "SMALL_HOURS_PORT": str(proxy_port), "SMALL_HOURS_UPSTREAM": "127.0.0.1:%d" % canned_port,
+                                  **({"SMALL_HOURS_LIMIT": str(limit)} if limit is not None else {}),
+                                  "SMALL_HOURS_LOG": os.path.join(work, "proxy.jsonl"), **{k: v for k, v in more.items() if k.startswith("SMALL_HOURS_")}},
+                             stdout=said, stderr=subprocess.STDOUT)]
     raws = []
     try:
         if not (wait_for(canned_port) and wait_for(proxy_port)):
@@ -468,7 +474,10 @@ def run(steps, limit, **more):
             p.wait(timeout=10)
     record = [json.loads(l) for l in io.open(os.path.join(work, "proxy.jsonl"), encoding="utf-8") if l.strip()]
     arrived = [json.loads(l)["body"] for l in io.open(os.path.join(work, "canned.jsonl"), encoding="utf-8") if l.strip()]
-    return {"messages": messages, "sizes": sizes, "texts": texts, "record": record, "arrived": arrived, "again": again, "raws": raws}
+    with io.open(console, encoding="utf-8", errors="replace") as f:
+        printed = f.read()
+    return {"messages": messages, "sizes": sizes, "texts": texts, "record": record, "arrived": arrived, "again": again, "raws": raws,
+            "console": printed}
 
 
 def pieces(raw):
@@ -634,11 +643,11 @@ def window_server(window):
     return server, asked
 
 
-def start_of(window, limit, more=None, record_at=None):
+def start_of(window, limit, more=None, record_at=None, args=()):
     """Starts the proxy in front of such a server, with SMALL_HOURS_LIMIT set or not, in a folder of its own.
     With `more`, settings beside those (a value of None takes a setting away); with `record_at`, the
-    record is looked for there. (the record's start line or None, the proxy's exit code or None,
-    what it printed, what the server was asked)."""
+    record is looked for there; `args` go on its command line. (the record's start line or None, the
+    proxy's exit code or None, what it printed, what the server was asked)."""
     work = tempfile.mkdtemp(prefix="small-hours-limit-")
     server, asked = window_server(window)
     port = free_port()
@@ -652,15 +661,16 @@ def start_of(window, limit, more=None, record_at=None):
         else:
             env[k] = v
     record_at = record_at or env.get("SMALL_HOURS_LOG")
-    p = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")], env=env, cwd=work,
+    p = subprocess.Popen([sys.executable, "-I", os.path.join(PROXY_DIR, "small_hours.py")] + list(args), env=env, cwd=work,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    listens = int(args[list(args).index("--port") + 1]) if "--port" in args else int(env["SMALL_HOURS_PORT"])
     code = None
     for _ in range(150):
         code = p.poll()
         if code is not None:
             break
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            socket.create_connection(("127.0.0.1", listens), timeout=0.2).close()
             break
         except OSError:
             time.sleep(0.1)
@@ -685,6 +695,102 @@ check("with SMALL_HOURS_LIMIT set the proxy asks the model server nothing at its
 start, code, printed, asked = start_of(0, None)
 check("with no SMALL_HOURS_LIMIT and a model server that does not say its window the proxy does not start, and says what to set",
       start is None and code == 2 and "SMALL_HOURS_LIMIT is not set" in printed and "three quarters" in printed, (start, code, printed[:200]))
+check("... it asked where llama.cpp, Ollama, LM Studio and vLLM report a window, in that order, and it says that Ollama and LM "
+      "Studio report it only for a model that is loaded",
+      asked == ["/props", "/api/ps", "/api/v1/models", "/v1/models"] and "only for a model that is loaded" in printed, (asked, printed[:400]))
+
+# ---- the window, checked once the model has answered ----------------------------------------------------
+# A model server that drops the oldest messages of a request that does not fit into its window, without an
+# error, and counts only what it kept (Ollama does), never reaches a limit at or above that window: the
+# memory is never cleared, and the task is the first thing the model no longer reads. So once the model
+# server has answered for a model (Ollama and LM Studio report the window only of a model that is loaded),
+# the proxy asks for that model's window, and a limit that is not below it is lowered to three quarters of
+# it. The stand-in counts a quarter of a request's bytes, drops the oldest messages over 8,000 tokens, and
+# reports a second model with a window of 2,048, which the job does not use.
+WHERE = {"ps": "/api/ps", "props": "/props", "lmstudio": "/api/v1/models", "vllm": "/v1/models"}
+for reports, server_name in (("ps", "Ollama"), ("props", "llama.cpp's server"), ("lmstudio", "LM Studio"), ("vllm", "vLLM")):
+    got = run(30, 20000, CANNED_WINDOW="8000", CANNED_REPORTS=reports, CANNED_DROP="1", CANNED_MODEL="m", CANNED_ALSO="another:2048")
+    if got is None:
+        check("the stand-in and the proxy start (%s)" % server_name, False)
+        continue
+    windows = [r for r in got["record"] if r["event"] == "window"]
+    clears = [r for r in got["record"] if r["event"] == "clear"]
+    check("a limit of 20,000, above the window of 8,000 that the model server reports as %s does (%s): after the first answer it is "
+          "lowered to 6,000 for the model the job uses (not to three quarters of the other model's window), once, and the record "
+          "says from what and where" % (server_name, WHERE[reports]),
+          len(windows) == 1 and windows[0].get("model") == "m" and windows[0].get("window") == 8000 and windows[0].get("limit") == 6000
+          and windows[0].get("was") == 20000 and windows[0].get("at") == WHERE[reports], windows)
+    check("... so the memory is cleared before the model server drops anything, and the job of 30 steps comes to its end",
+          len(clears) >= 1 and all(c["tokens_before"] < 8000 for c in clears) and any("all 30 steps are done" in t for t in got["texts"])
+          and not any(r["event"] == "count stopped" for r in got["record"]),
+          (len(clears), [c["tokens_before"] for c in clears], got["texts"][-1:]))
+    check("... and the console says it: the new limit, and a line for each clear, without the notes",
+          "the limit for m is 6000 tokens" in got["console"] and got["console"].count(": clear ") == len(clears)
+          and "Notes of the stand-in" not in got["console"], got["console"][-600:])
+
+got = run(30, 5000, CANNED_WINDOW="8000", CANNED_REPORTS="ps", CANNED_DROP="1")
+windows = [r for r in (got or {}).get("record", []) if r["event"] == "window"]
+check("a limit below the window the model server reports stays as it was set, and the console says nothing of it",
+      len(windows) == 1 and windows[0].get("window") == 8000 and windows[0].get("limit") == 5000 and "was" not in windows[0]
+      and "the limit for" not in got["console"], (windows, (got or {}).get("console", "")[-300:]))
+
+got = run(30, None, CANNED_WINDOW="8000", CANNED_REPORTS="ps", CANNED_DROP="1", CANNED_ALSO="embedder:2048")
+record = (got or {}).get("record", [])
+starts = [r for r in record if r["event"] == "start"]
+windows = [r for r in record if r["event"] == "window"]
+clears = [r for r in record if r["event"] == "clear"]
+check("with no SMALL_HOURS_LIMIT, while the job's model is not loaded yet, the limit at the start is three quarters of the smallest "
+      "window the model server reports (here that of a model another program loaded: 2,048), and the start line says where it came from",
+      len(starts) == 1 and starts[0].get("limit") == 1536 and starts[0].get("window") == 2048 and starts[0].get("window_at") == "/api/ps", starts)
+check("... and once the job's model has answered, its sessions' limit is three quarters of its own window (6,000), and the memory "
+      "is cleared at that, not at 1,536",
+      len(windows) == 1 and windows[0].get("limit") == 6000 and windows[0].get("was") == 1536 and clears
+      and all(c["tokens_before"] >= 3000 for c in clears) and "the limit for m is 6000 tokens" in got["console"],
+      (windows, [c["tokens_before"] for c in clears]))
+
+# A model server that reports no window and drops the oldest messages (an older Ollama): the limit cannot
+# be checked, and the sign is in the counts. The request grows, and the server counts no more than before.
+got = run(30, 1000000, CANNED_WINDOW="6000", CANNED_DROP="1")
+record = (got or {}).get("record", [])
+stopped = [r for r in record if r["event"] == "count stopped"]
+check("where the model server reports no window and drops the oldest messages: once a request has grown by 2,000 bytes or more "
+      "and the server's count did not grow, the record says so, once for the session, and so does the console, with what to set",
+      len(stopped) == 1 and stopped[0]["prompt"] <= stopped[0]["prompt_before"] and stopped[0]["bytes"] - stopped[0]["bytes_before"] >= 2000
+      and "may be dropping the oldest messages" in got["console"] and "SMALL_HOURS_LIMIT" in got["console"],
+      (stopped, (got or {}).get("console", "")[-400:]))
+check("... and nothing is changed by it: no clear, and the job goes on to its end",
+      not any(r["event"] == "clear" for r in record) and any("all 30 steps are done" in t for t in got["texts"]),
+      [r["event"] for r in record][-5:])
+
+LM_STUDIO_ROOM = (b'{"error":"Trying to keep the first 9000 tokens when context the overflows. However, the model is loaded with context '
+                  b'length of only 8192 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input"}')
+VLLM_ROOM = (b'{"object":"error","message":"This model\'s maximum context length is 8192 tokens. However, you requested 9000 tokens '
+             b'(8000 in the messages, 1000 in the completion). Please reduce the length of the messages or completion.","code":400}')
+check("LM Studio's and vLLM's refusals of a request that does not fit into the window are taken for such (a clear makes room); "
+      "another refusal is not",
+      mp.no_room(400, LM_STUDIO_ROOM) and mp.no_room(400, VLLM_ROOM) and not mp.no_room(400, b'{"error":"model not found"}'))
+
+saved_out = sys.stdout
+sys.stdout = io.StringIO()
+try:
+    mp.say("model \x1b[2Jnameé\x07")
+    shown = sys.stdout.getvalue()
+finally:
+    sys.stdout = saved_out
+check("a console line holds no control character and nothing but ASCII, whatever a model's name or a server's error holds",
+      shown.endswith(" Small Hours: model ?[2Jname??\n") and all(32 <= ord(c) < 127 for c in shown[:-1]), repr(shown))
+
+# ---- the command line ---------------------------------------------------------------------------------
+given_port = free_port()
+start, code, said, asked = start_of(0, 5000, args=["--limit", "7000", "--port", str(given_port)])
+check("an option of the command line wins over the environment (here --limit 7000 over SMALL_HOURS_LIMIT=5000, and --port), "
+      "and the record says which was taken",
+      start is not None and start.get("limit") == 7000 and start.get("limit_from") == "--limit" and start.get("port") == given_port,
+      (start, code, said[:300]))
+start, code, said, asked = start_of(0, 5000, args=["--port", "0", "--limit", "lots", "--pass", "PUT /x"])
+check("an option it cannot read stops the proxy at its start, with a line for each that names the option and its value",
+      start is None and code == 2 and "--port is '0'" in said and "--limit is 'lots'" in said and "--pass has an entry" in said,
+      (code, said[:500]))
 
 # ---- where the record goes ----------------------------------------------------------------------------
 # It holds the model's notes word for word. Written into the folder the proxy was started in, it sat in
@@ -1346,15 +1452,20 @@ check("by default the model list and llama.cpp's /props and /health pass, each w
 
 
 def any_server():
-    """A model server that answers every GET and POST with 200 and keeps what it was asked."""
-    asked = []
+    """A model server that answers every GET and POST with 200 and keeps what it was asked: the requests
+    Small Hours passed on, and apart from them (server.own) those it made of its own, which carry its
+    name as their User-Agent."""
+    asked, own, keys = [], [], []
 
     class Any(http.server.BaseHTTPRequestHandler):
         def answer(self):
             n = int(self.headers.get("Content-Length") or 0)
             if n:
                 self.rfile.read(n)
-            asked.append((self.command, self.path))
+            mine = (self.headers.get("User-Agent") or "").startswith("small-hours/")
+            (own if mine else asked).append((self.command, self.path))
+            if mine:
+                keys.append(self.headers.get("Authorization"))
             body = b'{"ok": true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1368,14 +1479,16 @@ def any_server():
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Any)
+    server.own, server.keys = own, keys
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, asked
 
 
-def ask(port, method, path, body=None):
+def ask(port, method, path, body=None, headers=None):
     raw = json.dumps(body).encode() if body is not None else None
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    conn.request(method, path, body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))} if raw is not None else {})
+    conn.request(method, path, body=raw, headers={**({"Content-Type": "application/json", "Content-Length": str(len(raw))} if raw is not None else {}),
+                                                  **(headers or {})})
     resp = conn.getresponse()
     data = resp.read()
     conn.close()
@@ -1400,13 +1513,14 @@ def passing(pass_env, tries):
         try:
             if not wait_for(port):
                 return None
-            got = [ask(port, m, path, body) for m, path, body in tries]
+            got = [ask(port, *t) for t in tries]
         finally:
             p.terminate()
             p.wait(timeout=10)
             server.shutdown()
             server.server_close()
     record = [json.loads(l) for l in io.open(os.path.join(work, "proxy.jsonl"), encoding="utf-8") if l.strip()]
+    passing.own, passing.keys = server.own, server.keys
     return got, asked, record, io.open(out, encoding="utf-8", errors="replace").read()
 
 
@@ -1426,6 +1540,9 @@ else:
                         ("POST", "/v1/chat/completions")], (answers[:6], asked))
     check("... nothing else does: a download of a model, the list of an Ollama server's models, a POST to /props, a path that climbs out of /v1/models, another API format; each gets 404",
           [s for s, _ in answers[6:]] == [404] * 5 and len(asked) == 6, ([s for s, _ in answers[6:]], asked[6:]))
+    check("Small Hours' own requests of the model server, once it has answered a chat completion: the four read-only requests "
+          "where model servers report their context window, once each, in their order, and nothing else",
+          passing.own == [("GET", "/props"), ("GET", "/api/ps"), ("GET", "/api/v1/models"), ("GET", "/v1/models")], passing.own)
     check("... with a message that names the request and the setting, and the list as it stands",
           all("SMALL_HOURS_PASS" in body and "now: GET /health, GET /models, GET /props, GET /v1/models" in body for _, body in answers[6:])
           and "POST /api/pull is not passed on" in answers[6][1], answers[6][1][:300])
@@ -1444,6 +1561,10 @@ else:
           bool(start) and start[0].get("pass") == "GET /health, GET /models, GET /props, GET /v1/models" and start[0].get("version") == mp.__version__
           and "passed on besides chat completions: GET /health, GET /models, GET /props, GET /v1/models" in printed
           and ("Small Hours %s on " % mp.__version__) in printed, (start, printed[:300]))
+
+got = passing(None, [("POST", "/v1/chat/completions", CHAT, {"Authorization": "Bearer the-agent's-key"})])
+check("... they carry the agent's key for the model server, where its chat request carries one",
+      got is not None and passing.keys == ["Bearer the-agent's-key"] * 4, getattr(passing, "keys", None))
 
 got = passing("GET /api/tags, POST /api/show", [("GET", "/api/tags", None), ("POST", "/api/show", {"model": "x"}), ("GET", "/v1/models", None),
                                                 ("POST", "/api/tags", {}), ("POST", "/v1/chat/completions", CHAT)])
@@ -1829,6 +1950,11 @@ for name in ("README.md", "USING-SMALL-HOURS.md"):
 missing = [(n, where) for n in read_by_code for where, text in [("--help", help_text)] + sorted(pages.items()) if n not in text]
 check("--help lists every setting the proxy reads, with its default, and README.md and USING-SMALL-HOURS.md name each",
       done.returncode == 0 and len(read_by_code) == 13 and not missing, (read_by_code, missing))
+options_missing = [(option, where) for option, name, _, _ in getattr(mp, "OPTIONS", ()) for where, text in
+                   [("--help", help_text)] + sorted(pages.items()) if option not in text or (where == "--help" and "%s: " % name not in text)]
+check("every setting is an option of the command line as well, --help names each beside its setting, and "
+      "USING-SMALL-HOURS.md and README.md name each option",
+      sorted(name for _, name, _, _ in getattr(mp, "OPTIONS", ())) == read_by_code and not options_missing, options_missing)
 check("with no SMALL_HOURS_UPSTREAM the model server is at 127.0.0.1:8080, where llama.cpp's server listens unless told otherwise, "
       "and --help says so", (mp.UP_HOST, mp.UP_PORT) == ("127.0.0.1", 8080) and "[127.0.0.1:8080]" in help_text,
       ((mp.UP_HOST, mp.UP_PORT), help_text[-600:]))
@@ -1913,6 +2039,51 @@ for link in links:
 check("every link of README.md is a full address, and one to a file of this repository names this version's tag and a file "
       "that exists, so that the links hold where the README is shown on its own, as on a package index",
       bool(links) and not wrong, wrong[:5])
+
+
+# ---- the example configurations ------------------------------------------------------------------
+# examples/ holds whole configuration files for two agents. They stay valid JSON, point the agent at
+# the address Small Hours listens on by default, turn the agent's own compaction off, and give the
+# agent a timeout no shorter than Small Hours' own wait for the model server; the package carries them.
+def example(*path):
+    try:
+        with io.open(os.path.join(PROXY_DIR, "examples", *path), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def at(obj, *keys):
+    """obj[k1][k2]..., or None where a step is missing."""
+    for k in keys:
+        obj = obj.get(k) if isinstance(obj, dict) else None
+    return obj
+
+
+SMALL_HOURS_AT = "http://127.0.0.1:8098/v1"     # SMALL_HOURS_ADDR and SMALL_HOURS_PORT as they come
+WAIT_MS = 1800 * 1000                           # SMALL_HOURS_TIMEOUT as it comes, in milliseconds
+pi_models, pi_settings, opencode = example("pi", "models.json"), example("pi", "settings.json"), example("opencode", "opencode.json")
+pi_provider = at(pi_models, "providers", at(pi_settings, "defaultProvider") or "")
+check("examples/: Pi's two files are JSON, point Pi at Small Hours' default address, name a model of that provider, turn "
+      "Pi's compaction off, and wait as long as Small Hours waits for the model server",
+      isinstance(pi_provider, dict) and pi_provider.get("baseUrl") == SMALL_HOURS_AT
+      and at(pi_settings, "defaultModel") in [m.get("id") for m in pi_provider.get("models", []) if isinstance(m, dict)]
+      and at(pi_settings, "compaction", "enabled") is False and (at(pi_settings, "httpIdleTimeoutMs") or 0) >= WAIT_MS,
+      (pi_models, pi_settings))
+oc_name, _, oc_model = (at(opencode, "model") or "").partition("/")
+oc_provider = at(opencode, "providers", oc_name)
+check("examples/: OpenCode's file is JSON, points OpenCode at Small Hours' default address, names a model of that provider, "
+      "turns both of OpenCode's compactions off, and waits as long as Small Hours waits for the model server",
+      isinstance(oc_provider, dict) and at(oc_provider, "settings", "baseURL") == SMALL_HOURS_AT
+      and isinstance(at(oc_provider, "models", oc_model), dict)
+      and at(opencode, "compaction", "auto") is False and at(opencode, "compaction", "background") is False
+      and min(at(oc_provider, "settings", "headerTimeout") or 0, at(oc_provider, "settings", "chunkTimeout") or 0) >= WAIT_MS,
+      opencode)
+manifest = ""
+if os.path.exists(os.path.join(PROXY_DIR, "MANIFEST.in")):
+    with io.open(os.path.join(PROXY_DIR, "MANIFEST.in"), encoding="utf-8") as f:
+        manifest = f.read()
+check("... and the package carries them", re.search(r"^recursive-include examples .*\*\.json", manifest, re.M) is not None, manifest)
 
 print()
 print("all as expected" if not FAILED else "NOT as expected: %d check(s)" % len(FAILED))

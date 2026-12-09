@@ -1,0 +1,8 @@
+{
+  "defaultProvider": "small-hours",
+  "defaultModel": "your-model",
+  "compaction": {
+    "enabled": false
+  },
+  "httpIdleTimeoutMs": 1800000
+}

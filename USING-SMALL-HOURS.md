@@ -23,7 +23,7 @@ the same way every time:
 
 | | What | Done by | The same every time? |
 |---|---|---|---|
-| **The mechanism** | Counting the context, estimating a request's tokens from its size before it is forwarded, requesting the notes as a call of its own tool, holding the agent's request while it does, putting the task and the notes in place of the earlier history, finding that position again in every request, capping tool results, making room when a request does not fit the window, keeping a waiting agent's stream open, keeping each session's state across a restart, forwarding only chat completions and the requests it is told to | Small Hours (code) | Yes |
+| **The mechanism** | Counting the context, estimating a request's tokens from its size before it is forwarded, requesting the notes as a call of its own tool, holding the agent's request while it does, putting the task and the notes in place of the earlier history, finding that position again in every request, capping tool results, holding the limit below the window the model server reports, making room when a request does not fit the window, keeping a waiting agent's stream open, keeping each session's state across a restart, forwarding only chat completions and the requests it is told to | Small Hours (code) | Yes |
 | **The setup** | The isolated environment the agent runs in, Small Hours between the agent and the model server, the limit, the agent's built-in compaction turned off, a limit on thinking | You, once per machine | Yes, once it is set |
 | **The task prompt** | The session's first message: the whole job, its steps, and for each step a command that checks it | **Your assistant (or you), for every job** | No: it is judgment, and it decides whether the job goes well |
 | **The work** | The changes, the notes, the moment it considers the job finished | The model | No |
@@ -54,6 +54,23 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   per byte than the session's earlier text (long runs of symbols, some scripts and languages) makes
   it come out low, and the response's count then finds the limit one request later. A session's
   first request has no estimate, since no count has come for it yet.*
+- **The limit is held below the window the model server reports.** Once a model has answered,
+  Small Hours asks the model server for that model's context window, where the server reports one:
+  llama.cpp's server at `/props` (`n_ctx`), Ollama at `/api/ps` (`context_length`, the CONTEXT
+  column of `ollama ps`), LM Studio at `/api/v1/models` (the `context_length` of a loaded instance),
+  vLLM at `/v1/models` (`max_model_len`). Ollama and LM Studio report it only for a model that is
+  loaded. Where `SMALL_HOURS_LIMIT` is not set, each model's limit is three quarters of its own
+  window. A limit that is set stays as it is below the window; at or above it, it is lowered to
+  three quarters of the window for that model, and the console and the record say so. Without
+  this, a model server that drops the oldest messages to make a request fit, as Ollama does without
+  an error, would never let its count reach the limit, and the task would be the first message
+  dropped. The lookups are read-only `GET` requests, made once per model (for the first 64 models)
+  and not subject to `SMALL_HOURS_PASS`, which is for the agent's requests; they carry the agent's
+  key where its request carried one, and the User-Agent `small-hours/` and the version.
+  *Guarantee, where the server reports the window. As a second line, Small Hours watches for a sign
+  of dropped messages: when a request grew by 2,000 bytes or more and the server counted no more
+  tokens than for the request before, the console and the record (`count stopped`) say so, once per
+  session, and nothing is changed. That is a heuristic, not a guarantee.*
 - **At the limit, the notes come first.** Before the agent's request is forwarded, Small Hours sends
   one of its own: the conversation so far, one more message that asks for the notes, the `notes` tool
   as the only tool offered, a call of it required (`"tool_choice": "required"`), and thinking off
@@ -87,8 +104,9 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   window: several large tool results at once. When the estimate finds the limit first, only the
   request for the notes can be affected; when it comes out low, or at a session's first request,
   the agent's request can be too. The model server then rejects the request as too long (llama.cpp's
-  server answers 400 with `exceed_context_size_error`; servers modeled on OpenAI's API name
-  `context_length_exceeded` or a "maximum context length"; or HTTP 413), or cuts the response off
+  server answers 400 with `exceed_context_size_error`; servers modeled on OpenAI's API, vLLM among
+  them, name `context_length_exceeded` or a "maximum context length"; LM Studio says that the model
+  is loaded "with context length of only" so many tokens; or HTTP 413), or cuts the response off
   where the window ends (`finish_reason` `length`). Then:
   - The request for the notes is sent again, smaller, at most twice: first with every tool result cut
     to 2,000 characters; then with the session's first message, a line stating how many messages
@@ -135,7 +153,9 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   fell on line ends, which lines of the result they were; a last line says how to retrieve the part
   that is needed (a narrower command, or a read of only those lines). The cut is the same at every
   request, so the model server has nothing to read again because of it. The agent keeps the full
-  result. *Guarantee. That the model then retrieves the part it needs is a hope: in testing it did.*
+  result. Only messages of the role `tool` are cut: an agent that hands back what a tool read in a
+  message of the user's gets no cap. *Guarantee. That the model then retrieves the part it needs is
+  a hope: in testing it did.*
 - **What it knows of a session survives a restart.** The position, the notes and the counts are
   written to a file of the session's own in `SMALL_HOURS_STATE` after every request and every clear,
   completely or not at all, and read back at startup. After a restart in the middle of a job, the
@@ -165,19 +185,25 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   that stays silent for five minutes while its request is read is dropped. A fault of Small Hours'
   own gets a 500 with a message, a line in the record (`error`) and a traceback on the console, and
   Small Hours carries on. *Guarantee.*
-- **It checks its settings at startup.** A value it cannot read (a port out of range, a limit that
-  is not a number, `https://` in `SMALL_HOURS_UPSTREAM`) stops it, with one line per setting that
-  says what the value must be, before anything is written. An empty value, or one of spaces only,
-  leaves a setting at its default, except for `SMALL_HOURS_PASS` and `SMALL_HOURS_SESSION_HEADER`,
-  where it means none. While it runs, its port is its own: on Windows no other program can listen on
-  it beside Small Hours, and a second Small Hours on the same port exits at startup with a message
-  that names `SMALL_HOURS_PORT`. A restart can take the port again at once. *Guarantee.*
+- **It checks its settings at startup.** Each setting is an environment variable and an option of
+  the command line (section 2); where both are given, the option wins. A value it cannot read (a
+  port out of range, a limit that is not a number, `https://` in `SMALL_HOURS_UPSTREAM`) stops it,
+  with one line per setting that names the option or the variable and says what the value must be,
+  before anything is written. An empty value, or one of spaces only, leaves a setting at its
+  default, except for `SMALL_HOURS_PASS` and `SMALL_HOURS_SESSION_HEADER`, where it means none.
+  While it runs, its port is its own: on Windows no other program can listen on it beside Small
+  Hours, and a second Small Hours on the same port exits at startup with a message that names
+  `SMALL_HOURS_PORT`. A restart can take the port again at once. *Guarantee.*
 - **It executes nothing and opens no files but its record and its state folder.** It talks to one
-  address, the model server. The agent's own key for that server (the `Authorization` header) is
-  passed on, and never written to the record or the state files. A record or state file it creates
-  is readable by its owner only (where the system has such permissions), and by default both lie in
-  a folder of the user's own, outside any project (section 5). *Guarantee.*
-- **Every decision goes into the record**, one line of JSON per event (section 5).
+  address, the model server, with the agent's requests and its own: the requests for the notes and
+  the lookups of the context window (above). The agent's own key for that server (the
+  `Authorization` header) is passed on, and never written to the record or the state files. A record
+  or state file it creates is readable by its owner only (where the system has such permissions),
+  and by default both lie in a folder of the user's own, outside any project (section 5).
+  *Guarantee.*
+- **Every decision goes into the record**, one line of JSON per event, and each clear, each refusal
+  of the model server, each change of the limit and each warning also onto the console, as one line
+  without the notes (section 5).
 
 What remains the model's: what it writes in the notes. *A hope, and the one the method rests on.*
 
@@ -233,15 +259,16 @@ where Docker containers cannot use the GPU.
   model server's address and port, and drops all other traffic.
 - **Keep the rest of the model server's API out of reach.** A model server's API does more than
   chat. Ollama's, for example, downloads and uploads models on request (`/api/pull`, `/api/push`),
-  from and to whichever registry the model name designates, so a request from inside the
-  environment could reach any server. Where Small Hours is the environment's only route to the model
-  server (the Docker setup above), its list of what passes (`SMALL_HOURS_PASS`) is the filter: by
-  default nothing goes through but chat completions, the model list and llama.cpp's `/props` and
-  `/health`, all of them requests that change nothing. Where the environment can reach the model
-  server's port itself (the virtual machine above), the agent can go around Small Hours: put a
-  filter in front of the model server that admits chat completion requests only, such as a reverse
-  proxy that forwards `POST /v1/chat/completions` alone (then set `SMALL_HOURS_LIMIT`, since Small
-  Hours cannot query the server's context window; if the agent requests the model list, also allow
+  from and to whichever registry the model name designates, so a request from inside the environment
+  could reach any server. Where Small Hours is the environment's only route to the model server (the
+  Docker setup above), its list of what passes (`SMALL_HOURS_PASS`) is the filter: by default
+  nothing goes through but chat completions, the model list and llama.cpp's `/props` and `/health`,
+  all of them requests that change nothing. Where the environment can reach the model server's port
+  itself (the virtual machine above), the agent can go around Small Hours: put a filter in front of
+  the model server that admits chat completion requests only, such as a reverse proxy that forwards
+  `POST /v1/chat/completions` alone (then set `SMALL_HOURS_LIMIT`, since Small Hours cannot ask the
+  server for its context window through such a filter, unless it also lets through the one `GET`
+  request where the server reports it, section 1; if the agent requests the model list, also allow
   `GET /v1/models`), or use the recommended deployment. The tested configuration (README) uses this
   deployment, behind such a filter.
 
@@ -251,31 +278,34 @@ the agent but the person watching it. Do not leave such a job running unattended
 
 ### The settings
 
-Small Hours' settings are environment variables; `small-hours --help` lists each with its default.
-The table also covers what to set in the agent and the model server.
+Each of Small Hours' settings is an option of the command line and an environment variable:
+`--limit 49152` and `SMALL_HOURS_LIMIT=49152` are the same, and where both are given, the option
+wins. `small-hours --help` lists each with its default. The table also covers what to set in the
+agent and the model server; the folder `examples/` holds complete configuration files for Pi and
+OpenCode that do so.
 
 | Setting | Value | Why |
 |---|---|---|
-| Where Small Hours runs | Inside the isolated environment, beside the agent: in a container of its own, or under a user account of its own (above). `small-hours`, or `python3 -I small_hours.py`, with its settings in the environment | The agent can then neither read the record nor stop or modify Small Hours. In the tested configuration it ran as a service inside the agent's virtual machine, under a different user account from the agent's. Run one Small Hours per record: a second one with the same record (and so the same state folder) does not start. |
-| `SMALL_HOURS_UPSTREAM` | `host:port` of the model server; `127.0.0.1:8080`, where llama.cpp's server listens by default, when not set | Plain HTTP, one address. `http://` before it and a slash after it are accepted; `https://` and a path are not. Small Hours forwards each request to the path the agent used. Ollama listens on port 11434. |
-| The agent's endpoint | `http://127.0.0.1:8098/v1` (or whatever path it had), in place of the model server's | Pi: `baseUrl` of the provider in `~/.pi/agent/models.json`. OpenCode 2.3.2: `baseURL` in the provider's `settings` in `opencode.json`. Check the names against your version. |
-| `SMALL_HOURS_LIMIT` | **The context window the model server really has, minus room for one more response and for the request for the notes.** For a window of 65,536: 49,152. When not set, Small Hours asks the model server for its window at startup and takes three quarters of it: llama.cpp reports it (at `/props`, `default_generation_settings.n_ctx`). A server that does not report it, such as Ollama, needs the number from you, and Small Hours does not start without it. With Ollama, take the window the model actually runs with (`ollama ps`, column CONTEXT), not the largest it could take (`ollama show`). | Before the request that reaches the limit is forwarded, one more is sent (the notes), which holds the whole context, the instruction and the notes' response: the limit leaves room for that. At 49,152 the largest such request took about 54,600 tokens with its response. Do not set it lower than necessary: every clear costs a request for the notes, a minute or more, and at half that limit the same job was cleared four times as often. There is no built-in number: a limit above the real window would mean that no clear ever happens, and nothing would say so. |
+| Where Small Hours runs | Inside the isolated environment, beside the agent: in a container of its own, or under a user account of its own (above). `small-hours`, or `python3 -I small_hours.py`, with its settings as options or in the environment | The agent can then neither read the record nor stop or modify Small Hours. In the tested configuration it ran as a service inside the agent's virtual machine, under a different user account from the agent's. Run one Small Hours per record: a second one with the same record (and so the same state folder) does not start. |
+| `SMALL_HOURS_UPSTREAM`, `--upstream` | `host:port` of the model server; `127.0.0.1:8080`, where llama.cpp's server listens by default, when not set | Plain HTTP, one address. `http://` before it and a slash after it are accepted; `https://` and a path are not. Small Hours forwards each request to the path the agent used. Ollama listens on port 11434. |
+| The agent's endpoint | `http://127.0.0.1:8098/v1` (or whatever path it had), in place of the model server's | Pi: `baseUrl` of the provider in `~/.pi/agent/models.json`. OpenCode 2.3.2: `baseURL` in the provider's `settings` in `opencode.json`. Check the names against your version; `examples/` has both files whole. |
+| `SMALL_HOURS_LIMIT`, `--limit` | **The context window the model server really has, minus room for one more response and for the request for the notes.** For a window of 65,536: 49,152. When not set, Small Hours asks the model server for its window at startup and takes three quarters of it, and once a model has answered, three quarters of that model's own window (section 1). llama.cpp's server, Ollama, LM Studio and vLLM report their window; Ollama and LM Studio only while a model is loaded, so start Small Hours after the model is loaded, or set the limit. A server that reports none needs the number from you, and Small Hours does not start without it. A limit that is set is checked against the window too: at or above it, it is lowered to three quarters of it. | Before the request that reaches the limit is forwarded, one more is sent (the notes), which holds the whole context, the instruction and the notes' response: the limit leaves room for that. At 49,152 the largest such request took about 54,600 tokens with its response. Do not set it lower than necessary: every clear costs a request for the notes, a minute or more, and at half that limit the same job was cleared four times as often. There is no built-in number: a limit above the real window would mean that no clear ever happens, and nothing would say so. Hence the check against the window the server reports, and the warning where it reports none (section 1). |
 | The agent's built-in compaction | **Off.** Pi 1.6.0: `"compaction": {"enabled": false}` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"compaction": {"auto": false, "background": false}` | The agent's summary is a request with another first message, which Small Hours takes for another conversation. And an agent that compacts at about Small Hours' limit gets there first: Pi compacts at its window minus 16,384, which is 49,152 at 65,536. |
 | The agent's timeouts | Longer than the notes take: half an hour in the tested configuration. Pi 1.6.0: `"httpIdleTimeoutMs": 1800000` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"headerTimeout": 1800000` and `"chunkTimeout": 1800000` in the provider's `settings` in `opencode.json` (milliseconds) | The agent's request waits while the notes are written. Whether the keep-alive lines reset an agent's timeout depends on whether it counts bytes or only whole events; a request for a whole response receives no lines at all. A timeout longer than the notes take works either way. |
 | The window the agent is told | What the model server has. Leave it. | With its compaction off, the agent's own history grows far past that window and it keeps sending it: Pi 1.6.0 and OpenCode 2.3.2 both did, up to 1.5 million bytes per request. An agent that refuses to send more than the window it believes in would stop there; that is not tested. |
-| `SMALL_HOURS_RESULT_CHARS` | 12,000 by default. `0` turns the cap off. | One tool result larger than the room left ends a session at the model server. 12,000 characters are about 3,500 tokens. |
+| `SMALL_HOURS_RESULT_CHARS`, `--result-chars` | 12,000 by default. `0` turns the cap off. | One tool result larger than the room left ends a session at the model server. 12,000 characters are about 3,500 tokens. |
 | A limit on thinking, if the model thinks | 2,048 tokens per response, with a sentence inserted where the thinking is cut. Every tested run used it (llama.cpp, `LLAMA_ARG_THINK_BUDGET=2048` and `LLAMA_ARG_THINK_BUDGET_MESSAGE`). | A small model reasons at length, and the agent sends earlier thinking back: about a quarter of a full context was the model's own earlier thinking. A recommendation, not a requirement of Small Hours. |
 | A model server that acts on `"tool_choice": "required"` and `chat_template_kwargs` | llama.cpp started with `--jinja` acts on both. Ollama (0.40) accepts both and acts on neither. | The first makes the response to the request for the notes the notes and nothing else. The second turns thinking off for that one request. Where the server acts on neither, the model is asked but not held, and it thinks before it writes its notes; in a short test with Ollama and a model of 9 billion parameters the notes still came at the first attempt every time. A server that rejects such a request outright is not tested. `small-hours-try` shows within a minute or two how your server and model do (section 5). |
-| `SMALL_HOURS_ADDR` | `127.0.0.1`, beside the agent. In a container of its own: `0.0.0.0`, on the environment's internal network, with no port published | Small Hours has no authentication of its own. Any client that reaches its port reaches the model server through it. |
-| `SMALL_HOURS_PORT` | `8098` by default | The port Small Hours listens on. While it runs, the port is its own (section 1). |
-| `SMALL_HOURS_PASS` | Leave it, unless the agent needs another of the model server's requests | What is forwarded unchanged besides chat completions: entries separated by commas, each a path with `GET` or `POST` before it (`GET` when none is given). The default is `GET /v1/models, GET /models, GET /props, GET /health`. A list of your own replaces it, so include again those you still need. `*` forwards every GET and POST request; an empty value, none. When an agent stops on a 404 that names this setting, the record's `not passed on` line says which request it was; add it only if it changes nothing on the model server. |
-| `SMALL_HOURS_LOG` | Leave it, or a file outside the workspace | When not set, the record goes to `small-hours/small-hours.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and macOS, and under `%LOCALAPPDATA%` on Windows: on Linux and macOS in a folder with mode 0700 and a file with mode 0600, on Windows with the permissions of `%LOCALAPPDATA%` (by default the user account and the system's administrators). It holds the notes verbatim, and the notes quote what the model read: inside the project the agent could read it, and one `git add -A` would publish it. |
-| `SMALL_HOURS_STATE` | Leave it: the folder `small-hours-sessions` beside the record. `off` keeps no state | A file per session, written after every request and every clear and read back at startup, so that a restart loses no session's position or notes. Like the record, the files hold the notes verbatim, and each session's first message too: keep them where the agent cannot read them. On Linux and macOS the folder gets mode 0700 and the files 0600. A file unused for 30 days is deleted at startup. |
-| `SMALL_HOURS_KEEPALIVE` | 10 by default. `0` sends none | Seconds between the lines a streaming agent receives while its request waits for the notes. An agent whose event-stream reader does not skip comment lines (lines that begin with a colon) needs `0`, and then a timeout longer than the notes take. |
-| `SMALL_HOURS_SESSION_HEADER` | Leave it, unless two sessions at once may begin with the same first message | Small Hours reads the header `X-Small-Hours-Session` where a request carries one: requests with different values never share a context. Where the agent can be set to send a header of its own (look for headers in its provider settings), give each job its own value. Where a front end already sends a header that names its chat, put that header's name here. An empty value reads none. |
-| `SMALL_HOURS_TRIES` | 3 by default | Attempts to obtain the notes before the agent's request is forwarded without a clear. A request for the notes that does not fit the window does not count: it is sent again smaller. |
-| `SMALL_HOURS_TIMEOUT` | 1800 by default | Seconds to wait for the model server, per request. |
-| `SMALL_HOURS_ALWAYS` | 0 by default | `1` clears at every request, whatever the count: for testing only. |
+| `SMALL_HOURS_ADDR`, `--addr` | `127.0.0.1`, beside the agent. In a container of its own: `0.0.0.0`, on the environment's internal network, with no port published | Small Hours has no authentication of its own. Any client that reaches its port reaches the model server through it. |
+| `SMALL_HOURS_PORT`, `--port` | `8098` by default | The port Small Hours listens on. While it runs, the port is its own (section 1). |
+| `SMALL_HOURS_PASS`, `--pass` | Leave it, unless the agent needs another of the model server's requests | What is forwarded unchanged besides chat completions: entries separated by commas, each a path with `GET` or `POST` before it (`GET` when none is given). The default is `GET /v1/models, GET /models, GET /props, GET /health`. A list of your own replaces it, so include again those you still need. `*` forwards every GET and POST request; an empty value, none. When an agent stops on a 404 that names this setting, the record's `not passed on` line says which request it was; add it only if it changes nothing on the model server. |
+| `SMALL_HOURS_LOG`, `--log` | Leave it, or a file outside the workspace | When not set, the record goes to `small-hours/small-hours.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and macOS, and under `%LOCALAPPDATA%` on Windows: on Linux and macOS in a folder with mode 0700 and a file with mode 0600, on Windows with the permissions of `%LOCALAPPDATA%` (by default the user account and the system's administrators). It holds the notes verbatim, and the notes quote what the model read: inside the project the agent could read it, and one `git add -A` would publish it. |
+| `SMALL_HOURS_STATE`, `--state` | Leave it: the folder `small-hours-sessions` beside the record. `off` keeps no state | A file per session, written after every request and every clear and read back at startup, so that a restart loses no session's position or notes. Like the record, the files hold the notes verbatim, and each session's first message too: keep them where the agent cannot read them. On Linux and macOS the folder gets mode 0700 and the files 0600. A file unused for 30 days is deleted at startup. |
+| `SMALL_HOURS_KEEPALIVE`, `--keepalive` | 10 by default. `0` sends none | Seconds between the lines a streaming agent receives while its request waits for the notes. An agent whose event-stream reader does not skip comment lines (lines that begin with a colon) needs `0`, and then a timeout longer than the notes take. |
+| `SMALL_HOURS_SESSION_HEADER`, `--session-header` | Leave it, unless two sessions at once may begin with the same first message | Small Hours reads the header `X-Small-Hours-Session` where a request carries one: requests with different values never share a context. Where the agent can be set to send a header of its own (look for headers in its provider settings), give each job its own value. Where a front end already sends a header that names its chat, put that header's name here. An empty value reads none. |
+| `SMALL_HOURS_TRIES`, `--tries` | 3 by default | Attempts to obtain the notes before the agent's request is forwarded without a clear. A request for the notes that does not fit the window does not count: it is sent again smaller. |
+| `SMALL_HOURS_TIMEOUT`, `--timeout` | 1800 by default | Seconds to wait for the model server, per request. |
+| `SMALL_HOURS_ALWAYS`, `--always` | 0 by default | `1` clears at every request, whatever the count: for testing only. |
 
 **A restart of Small Hours while a session runs is harmless, where its state folder survives it.**
 What Small Hours knows of a session (the position, the notes) is in its state folder as well as in
@@ -403,19 +433,25 @@ a test that asserts nothing), and prints why it fails.
 
 At startup, Small Hours prints one line: its version, where it listens, the model server, the limit,
 the cap on tool results, what it forwards besides chat completions, its record and its state folder.
-Then read the record: by default `$XDG_STATE_HOME/small-hours/small-hours.jsonl` on Linux and macOS
-(`~/.local/state/...` when `XDG_STATE_HOME` is not set), `%LOCALAPPDATA%\small-hours\small-hours.jsonl`
-on Windows, or the file `SMALL_HOURS_LOG` names. Every line has the time (`t`: ISO 8601 with the
-offset from UTC, such as `2026-12-08T18:57:13-05:00`), the kind of event (`event`) and, for a
-session's events, a short name of the session (`conv`). A second session that began with the same
-first message has the same name followed by `-2`, and so on.
+While it runs, it prints a line for each clear (the session, the clear's number, and how many
+messages and tokens it replaced), each refusal of the model server (in the server's words, at most
+200 characters), each change of a model's limit, and each warning: notes that did not come, a
+session left alone, a count that stopped growing. It never prints the notes, which quote what the
+model read. Then read the record: by default `$XDG_STATE_HOME/small-hours/small-hours.jsonl` on
+Linux and macOS (`~/.local/state/...` when `XDG_STATE_HOME` is not set),
+`%LOCALAPPDATA%\small-hours\small-hours.jsonl` on Windows, or the file `SMALL_HOURS_LOG` names.
+Every line has the time (`t`: ISO 8601 with the offset from UTC, such as
+`2026-12-08T18:57:13-05:00`), the kind of event (`event`) and, for a session's events, a short name
+of the session (`conv`). A second session that began with the same first message has the same name
+followed by `-2`, and so on.
 
 | Line | Means | Look for |
 |---|---|---|
-| `start` | Small Hours started, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit came from: `SMALL_HOURS_LIMIT`, or the window the model server reported. `state` is the state folder, or `off`; `keepalive` and `timeout` are in seconds. |
+| `start` | Small Hours started, with its version and its settings. | `limit`, `result_chars` and `pass` are what you meant to set. `limit_from` says where the limit came from: `SMALL_HOURS_LIMIT`, `--limit`, or the window the model server reported (`window`, and `window_at`: where it was read). A model's own limit can differ: see `window`. `state` is the state folder, or `off`; `keepalive` and `timeout` are in seconds. |
 | `state` | The sessions read back from the state folder at startup. | `restored`: how many; after a restart in the middle of a job, at least the one that was running. `deleted`: files unused for 30 days, pieces of files whose writing never finished, and sessions beyond the number kept (section 1). |
 | `state unreadable` | A file in the state folder that is not a session state Small Hours can read. | `file` and `why`. It is left where it is; the session it stood for starts afresh. |
 | `state not saved` | A session's state could not be written. | `why`: a full disk, or a folder whose permissions changed. The session continues; a restart before its next request would not find its position. |
+| `window` | Small Hours asked the model server for a model's context window, after the model's first response. Once per model. | `model`, `window` and `limit`: the limit that model's sessions get. `at` is where the server reported the window; where it reported none, `window` is null and `why` says why not. `was` appears where the limit changed: a limit set at or above the window was lowered, or, with none set, the model's own window gave another limit than the one at startup. |
 | `request` | One request of the agent was forwarded and answered. | `status` 200. `tokens`: the context after the response. `messages` and `bytes_in` grow for the whole session (the agent's own history); `sent_messages` and `bytes_sent` drop at every clear. `full: true` means the notes are requested at the next request. `estimate`: the tokens estimated from the request's size before it was forwarded (none on a session's first request); `prompt`: what the model server counted for the request that was sent. Where nothing was cleared at that request, the two can be compared: that is how close the estimate comes with your model. `keepalive`: how many keep-alive lines the agent received while it waited. `usage_dropped`: the chunk with only the count was withheld from an agent that did not ask for it. `error_in_stream`: an error that reached the agent as the stream's last event, in the model server's words. |
 | `request` with `place` | How the position of the last clear was found in the agent's history. | `nothing replaced yet` before the first clear, `found` after it. `found (N of the M messages replaced had changed their content)` is an agent that prunes its history: harmless. **`moved back`** or **`began again`** means the agent changed its history itself: its built-in compaction is probably still on. |
 | `request` with `cleared` | The notes were requested at this request. | `full_by` says what found the full context: `estimate` (the request's size, before it was forwarded) or `count` (the previous response). `true`: the context was cleared, with new notes or without them (the `clear` line says which). `false` means the attempts brought no notes: read the `notes` lines before it. |
@@ -424,6 +460,7 @@ first message has the same name followed by `-2`, and so on.
 | `clear` | The context was cleared. | `tokens_before` is the last count before it: below the limit where the estimate found the full context (the request's own size was over it) or where a single step took the history past the window, a little over it where the count found it. `handoff_chars` is the size of what went in its place, the task and the notes. `notes` holds the notes themselves. `fresh_notes: false` is a clear without new notes: `why` says why, `notes_from_clear` which clear's notes went with it. Many of these mean that single steps add more than the window holds. |
 | `cap` | A tool result was cut, once per result. | `chars` is what the tool returned, `kept` what was forwarded. Many of these: the task prompt should tell the agent to read in pieces. |
 | `left alone` | A clear could not help this conversation, and it continues without Small Hours' memory management. | It should not appear. `why` says which case: the task prompt is too large for the limit, or the task and the notes fill the context by themselves. |
+| `count stopped` | A request grew by 2,000 bytes or more, and the model server counted no more tokens than for the request before: it may be dropping the oldest messages to make the request fit. Once per session; nothing is changed. | `bytes_before` and `bytes`, `prompt_before` and `prompt`, and `limit`. Set the limit to about three quarters of the window the server really has. |
 | `broken` | The model server did not answer a request, or broke off its response. | `why` names the error. The agent got a 502, or, where part of the response had reached it, an error at the end of the stream or a response that ends where it broke off. |
 | `agent gone` | The agent hung up before its response was complete: it gave up, or it was stopped. | `why` names the error. Many of these: the agent's timeout is shorter than the notes take (section 2). |
 | `error` | A fault of Small Hours' own while it served a request. | `why` names it; the agent got a 500, and the console shows the traceback. It should not appear: please report it, with the traceback. |
@@ -478,7 +515,8 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
   `small-hours-try`.
 - **The model stops when its checks pass**, and does no more than they require (section 3).
 - **Not tested:** macOS, a real job on a model server other than llama.cpp (Ollama has had the
-  synthetic job only), a third agent, a job of more than two hours, a person typing in the middle,
-  two sessions at once, an agent that returns pictures. A restart in the middle of a job and the
-  keep-alive lines have been tested against the stub model server of the tests only, not yet with Pi,
-  OpenCode and a real model.
+  synthetic job only; LM Studio and vLLM nothing but the stub model server of the tests, which
+  answers as their documentation and error messages describe), a third agent, a job of more than two
+  hours, a person typing in the middle, two sessions at once, an agent that returns pictures. A
+  restart in the middle of a job and the keep-alive lines have been tested against the stub model
+  server of the tests only, not yet with Pi, OpenCode and a real model.

@@ -51,8 +51,9 @@ to one address.
     small-hours                  installed as a package (pipx install small-hours)
     python3 small_hours.py       or this file alone, without installing
 
-The settings are environment variables. SETTINGS_HELP below, which --help prints, lists each with
-its default.
+Each setting is an environment variable and an option of the command line, which wins. OPTIONS below,
+which --help prints, lists each with its default. Each clear, each refusal of the model server, each
+change of the limit and each warning is also a line on the console, without the notes.
 """
 import argparse
 import datetime
@@ -66,6 +67,7 @@ import re
 import socket
 import socketserver
 import sys
+import textwrap
 import threading
 import time
 import traceback
@@ -79,15 +81,53 @@ except ImportError:
 __version__ = "0.4.0"
 
 # ---- the settings ---------------------------------------------------------------------------------
-# Read from the environment when the file is loaded. A value that cannot be read leaves its setting at
-# the default and puts a line in SETTING_ERRORS: main() prints every such line and does not start.
+# Read from the environment when the file is loaded, and again in main() where the command line gives
+# any: an option on the command line wins over the environment. A value that cannot be read leaves its
+# setting at the default and puts a line in SETTING_ERRORS: main() prints every such line and does not
+# start.
 SETTING_ERRORS = []
+GIVEN = {}          # the settings the command line gives, by the name of the setting (main)
+
+# Each setting as an option of the command line: (option, setting, what it takes, what it is [default]).
+OPTIONS = (
+    ("--upstream", "SMALL_HOURS_UPSTREAM", "HOST:PORT", "the model server, host:port, plain HTTP [127.0.0.1:8080]"),
+    ("--limit", "SMALL_HOURS_LIMIT", "TOKENS", "tokens at which a session's context counts as full [three quarters of the "
+                                               "context window the model server reports]"),
+    ("--addr", "SMALL_HOURS_ADDR", "ADDRESS", "the address Small Hours listens on [127.0.0.1]"),
+    ("--port", "SMALL_HOURS_PORT", "PORT", "the port it listens on [8098]"),
+    ("--pass", "SMALL_HOURS_PASS", "LIST", "requests other than chat completions that are forwarded unchanged; * for every "
+                                           "GET and POST, empty for none [GET /v1/models, GET /models, GET /props, GET /health]"),
+    ("--log", "SMALL_HOURS_LOG", "FILE", "the record [small-hours/small-hours.jsonl under $XDG_STATE_HOME or ~/.local/state; "
+                                         "on Windows under %LOCALAPPDATA%]"),
+    ("--state", "SMALL_HOURS_STATE", "FOLDER", "the folder that holds each session's state; off for none "
+                                               "[small-hours-sessions, beside the record]"),
+    ("--session-header", "SMALL_HOURS_SESSION_HEADER", "NAME", "the request header that names a session; empty for none "
+                                                               "[X-Small-Hours-Session]"),
+    ("--tries", "SMALL_HOURS_TRIES", "N", "attempts to obtain the notes [3]"),
+    ("--result-chars", "SMALL_HOURS_RESULT_CHARS", "N", "the most characters of one tool result that are forwarded; 0 for "
+                                                        "no cap [12000]"),
+    ("--keepalive", "SMALL_HOURS_KEEPALIVE", "SECONDS", "seconds between keep-alive lines to an agent whose streamed response "
+                                                        "waits for the notes; 0 for none [10]"),
+    ("--timeout", "SMALL_HOURS_TIMEOUT", "SECONDS", "seconds to wait for the model server [1800]"),
+    ("--always", "SMALL_HOURS_ALWAYS", "N", "1: a clear at every request, for tests only [0]"),
+)
+OPTION_OF = {name: option for option, name, _, _ in OPTIONS}
+
+
+def given_as(name):
+    """How the setting NAME was given, as its messages name it: its option where the command line gave it."""
+    return OPTION_OF[name] if name in GIVEN else name
+
+
+def raw_setting(name, default):
+    """The text of the setting NAME as it was given: on the command line, else in the environment, else DEFAULT."""
+    return GIVEN[name] if name in GIVEN else os.environ.get(name, default)
 
 
 def setting(name, default, read=None):
     """The setting NAME: its DEFAULT where it is not set or empty; otherwise its value, made by READ
     where one is given (READ raises ValueError with what the value must be)."""
-    text = os.environ.get(name, "").strip()
+    text = raw_setting(name, "").strip()
     if not text:
         return default
     if read is None:
@@ -95,7 +135,7 @@ def setting(name, default, read=None):
     try:
         return read(text)
     except ValueError as e:
-        SETTING_ERRORS.append("%s is %r: %s." % (name, text, e))
+        SETTING_ERRORS.append("%s is %r: %s." % (given_as(name), text, e))
         return default
 
 
@@ -165,19 +205,6 @@ def default_record():
 
 
 DEFAULT_UPSTREAM = "127.0.0.1:8080"     # where llama.cpp's llama-server listens unless it is told otherwise
-ADDR = setting("SMALL_HOURS_ADDR", "127.0.0.1")
-PORT = setting("SMALL_HOURS_PORT", 8098, whole(1, 65535))
-UP_HOST, UP_PORT = setting("SMALL_HOURS_UPSTREAM", upstream(DEFAULT_UPSTREAM), upstream)
-LIMIT = setting("SMALL_HOURS_LIMIT", None, whole(1))    # None: three quarters of the model server's window (main)
-_log = setting("SMALL_HOURS_LOG", "")
-LOG_GIVEN = bool(_log)
-LOG = _log or default_record()
-SESSION_HEADER = os.environ.get("SMALL_HOURS_SESSION_HEADER", "X-Small-Hours-Session").strip()   # empty: none is read
-TRIES = setting("SMALL_HOURS_TRIES", 3, whole(1))
-TIMEOUT = setting("SMALL_HOURS_TIMEOUT", 1800.0, seconds(False))
-ALWAYS = setting("SMALL_HOURS_ALWAYS", False, flag)
-RESULT_CHARS = setting("SMALL_HOURS_RESULT_CHARS", 12000, whole(0))
-KEEPALIVE = setting("SMALL_HOURS_KEEPALIVE", 10.0, seconds(True))
 
 
 def default_state():
@@ -185,8 +212,6 @@ def default_state():
     return os.path.join(os.path.dirname(os.path.abspath(LOG)), "small-hours-sessions")
 
 
-_state = setting("SMALL_HOURS_STATE", "")
-STATE = None if _state.lower() == "off" else (_state or default_state())    # None: no state is kept
 STATE_FORMAT = 1                        # the shape of a state file; a file of another shape is not read
 STATE_DAYS = 30                         # a session not used for this many days is deleted at the start
 
@@ -226,39 +251,45 @@ def pass_shown(passes):
     return ", ".join("%s %s" % pair for pair in sorted(passes, key=lambda p: (p[1], p[0]))) or "none"
 
 
-try:
-    PASS = pass_list(os.environ.get("SMALL_HOURS_PASS", DEFAULT_PASS))
-except ValueError as e:
-    PASS = frozenset()
-    SETTING_ERRORS.append("SMALL_HOURS_PASS has an entry it cannot read: %r. Each entry is a path that begins with /, "
-                          "with GET or POST before it (GET where none is given), and entries are split by commas; * alone "
-                          "lets every GET and POST request through." % str(e))
+def read_settings():
+    """Reads every setting into the globals below: from the command line where main() put it there
+    (GIVEN), else from the environment. Run when the file is loaded, and by main() once more where the
+    command line gives any."""
+    global ADDR, PORT, UP_HOST, UP_PORT, LIMIT, LIMIT_GIVEN, LOG, LOG_GIVEN, SESSION_HEADER, TRIES, TIMEOUT
+    global ALWAYS, RESULT_CHARS, KEEPALIVE, STATE, PASS
+    del SETTING_ERRORS[:]
+    ADDR = setting("SMALL_HOURS_ADDR", "127.0.0.1")
+    PORT = setting("SMALL_HOURS_PORT", 8098, whole(1, 65535))
+    UP_HOST, UP_PORT = setting("SMALL_HOURS_UPSTREAM", upstream(DEFAULT_UPSTREAM), upstream)
+    LIMIT = setting("SMALL_HOURS_LIMIT", None, whole(1))    # None: three quarters of the model server's window (main)
+    LIMIT_GIVEN = LIMIT is not None
+    log_at = setting("SMALL_HOURS_LOG", "")
+    LOG_GIVEN = bool(log_at)
+    LOG = log_at or default_record()
+    SESSION_HEADER = raw_setting("SMALL_HOURS_SESSION_HEADER", "X-Small-Hours-Session").strip()     # empty: none is read
+    TRIES = setting("SMALL_HOURS_TRIES", 3, whole(1))
+    TIMEOUT = setting("SMALL_HOURS_TIMEOUT", 1800.0, seconds(False))
+    ALWAYS = setting("SMALL_HOURS_ALWAYS", False, flag)
+    RESULT_CHARS = setting("SMALL_HOURS_RESULT_CHARS", 12000, whole(0))
+    KEEPALIVE = setting("SMALL_HOURS_KEEPALIVE", 10.0, seconds(True))
+    state_at = setting("SMALL_HOURS_STATE", "")
+    STATE = None if state_at.lower() == "off" else (state_at or default_state())    # None: no state is kept
+    try:
+        PASS = pass_list(raw_setting("SMALL_HOURS_PASS", DEFAULT_PASS))
+    except ValueError as e:
+        PASS = frozenset()
+        SETTING_ERRORS.append("%s has an entry it cannot read: %r. Each entry is a path that begins with /, with GET or POST "
+                              "before it (GET where none is given), and entries are split by commas; * alone lets every GET "
+                              "and POST request through." % (given_as("SMALL_HOURS_PASS"), str(e)))
 
-# What --help prints after its usage line: every setting, with its default in brackets.
+
+read_settings()
+
+# What --help prints after the options.
 SETTINGS_HELP = """\
-settings, from the environment (the default in brackets):
-  SMALL_HOURS_UPSTREAM        the model server, host:port, plain HTTP [127.0.0.1:8080]
-  SMALL_HOURS_LIMIT           tokens at which a session's context counts as full [three quarters
-                              of the context window the model server reports at /props]
-  SMALL_HOURS_ADDR            the address Small Hours listens on [127.0.0.1]
-  SMALL_HOURS_PORT            the port it listens on [8098]
-  SMALL_HOURS_PASS            requests other than chat completions that are forwarded unchanged;
-                              * for every GET and POST, empty for none
-                              [GET /v1/models, GET /models, GET /props, GET /health]
-  SMALL_HOURS_LOG             the record [small-hours/small-hours.jsonl under $XDG_STATE_HOME
-                              or ~/.local/state; on Windows under %LOCALAPPDATA%]
-  SMALL_HOURS_STATE           the folder that holds each session's state; off for none
-                              [small-hours-sessions, beside the record]
-  SMALL_HOURS_SESSION_HEADER  the request header that names a session; empty for none
-                              [X-Small-Hours-Session]
-  SMALL_HOURS_TRIES           attempts to obtain the notes [3]
-  SMALL_HOURS_RESULT_CHARS    the most characters of one tool result that are forwarded; 0 for
-                              no cap [12000]
-  SMALL_HOURS_KEEPALIVE       seconds between keep-alive lines to an agent whose streamed response
-                              waits for the notes; 0 for none [10]
-  SMALL_HOURS_TIMEOUT         seconds to wait for the model server [1800]
-  SMALL_HOURS_ALWAYS          1: a clear at every request, for tests only [0]
-README.md and USING-SMALL-HOURS.md describe each."""
+Each option can be set in the environment instead, by the name that begins its text; an option
+given on the command line wins over the environment. Defaults are in brackets. README.md and
+USING-SMALL-HOURS.md describe each setting."""
 
 
 def passes(method, path):
@@ -270,6 +301,7 @@ MAX_BODY = 256 * 1024 * 1024            # a tool's whole history comes with ever
 KEEP_SAME = 16                          # the most conversations kept that began with the same first message
 KEEP_MOST = 256                         # the most conversations kept in all; the one used longest ago goes first
 READ_TIMEOUT = 300                      # seconds an agent's connection may stay silent while its request is read
+GROWN_BYTES = 2000                      # a request this much larger than the one before must count more tokens (serve)
 
 # What of the agent's request stays out of the request for the notes: its limits on the length of an
 # answer and its stop sequences are made for its own answers. The notes may need more room than they
@@ -333,9 +365,10 @@ GAP = ("[%d earlier messages of this session are left out here, so that this req
 
 # How a model server says that a request does not fit into its window: llama.cpp's server (400,
 # exceed_context_size_error), servers in the manner of OpenAI's API (context_length_exceeded, "maximum
-# context length"); and HTTP 413.
+# context length", as vLLM says it too), LM Studio ("loaded with context length of only N tokens");
+# and HTTP 413.
 ROOM = re.compile(r"exceed_context_size|exceeds the available context size|context size has been exceeded|"
-                  r"context_length_exceeded|maximum context length", re.I)
+                  r"context_length_exceeded|maximum context length|context length of only", re.I)
 KEPT_MOST = 1024 * 1024                 # the most of a refusal that is kept back (an error, not an answer)
 
 log_lock = threading.Lock()
@@ -358,6 +391,23 @@ def log(obj):
                 line = line[os.write(fd, line):]
         finally:
             os.close(fd)
+
+
+say_lock = threading.Lock()
+
+
+def say(text):
+    """One line on the console (standard output), with the time: for each clear, each refusal of the
+    model server, each change of the limit and each warning, beside the record's line. Never the
+    notes: they may quote anything the model read, and the record, readable by its owner only, holds
+    them. Where there is no console to write to, the record has it all the same. A line can carry what
+    others sent (a model's name, a server's error): it is printed in ASCII, without control characters."""
+    text = "".join(c if c.isprintable() else "?" for c in text).encode("ascii", "replace").decode("ascii")
+    with say_lock:
+        try:
+            print("%s Small Hours: %s" % (time.strftime("%H:%M:%S"), text), flush=True)
+        except (OSError, ValueError):
+            pass
 
 
 def text_of(message):
@@ -525,6 +575,7 @@ class Conversation:
         self.requests = 0
         self.capped = set()         # the results of tools that the record names as cut already
         self.gone = False           # taken out of the table (drop): its state is no longer written
+        self.dropping = False       # the record has said that the model server's count stopped growing (serve)
 
     def forget(self):
         self.ids, self.bones, self.handoff, self.notes, self.next, self.noted, self.full = [], [], None, "", "", 0, False
@@ -1462,12 +1513,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                  "handoff_chars": len(conv.handoff["content"]), "fresh_notes": bool(got)}
         entry.update({"notes": conv.notes} if got else {"why": why, "notes_from_clear": conv.noted or None})
         log(entry)
+        if got:
+            say("session %s: clear %d: %d messages (%d tokens at the last count) replaced by the task and the model's notes"
+                % (conv.key, conv.clears, len(rest), conv.tokens))
+        else:
+            say("session %s: clear %d without fresh notes (%s): %d messages (%d tokens at the last count) replaced by the task%s"
+                % (conv.key, conv.clears, why, len(rest), conv.tokens, " and the notes of clear %d" % conv.noted if conv.noted else ""))
         save(conv)              # the notes are kept at once, whatever becomes of the tool's request
         return [conv.handoff]
 
     def serve(self, conv, req, raw, system, rest):
         t0 = time.time()
         conv.requests += 1
+        model = req.get("model") if isinstance(req.get("model"), str) else ""
+        limit = limit_for(model)
         record = {"event": "request", "conv": conv.key, "n": conv.requests, "messages": len(rest), "bytes_in": len(raw)}
         whole, how = place(conv, rest)
         record["place"] = how
@@ -1504,19 +1563,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         guess = reckon(conv, len(data) - picture_bytes(system + view))
         if guess is not None:
             record["estimate"] = guess
-        if conv.full or (not conv.alone and guess is not None and guess >= LIMIT):
+        if conv.full or (not conv.alone and guess is not None and guess >= limit):
             record["full_by"] = "count" if conv.full else "estimate"
             self.wait_aloud(stream)
             got, room = self.ask_notes(conv, req, system, whole)
             if got or room:
                 view = self.clear(conv, rest, got, "the request for the notes does not fit into the window, not even in its smallest form")
                 data = body(view)
+            else:
+                say("session %s: the model did not hand over its notes in %d tries; the request goes on as it came, and the "
+                    "notes are asked for again at the next request" % (conv.key, TRIES))
             record["cleared"] = bool(got or room)
         # A refusal is kept back while a clear can still help: where there is more than one message to stand for.
         answer = self.call(data, stream, relay=True, hold=not conv.alone and len(view) > 1, drop_usage=add_usage)
         if answer.kept is not None:
             room = no_room(answer.status, answer.kept)
             record["refused"] = {"status": answer.status, "room": room, "bytes_sent": len(data), "error": error_text(answer.kept)}
+            say("session %s: the model server refused a request (HTTP %d%s): %s" % (
+                conv.key, answer.status, ", it does not fit into the window: a clear follows" if room else "", error_text(answer.kept)))
             if not room:
                 self.send_kept(answer)
             else:
@@ -1542,25 +1606,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conv.tokens = (len(data) + answer.bytes) // 4       # no count came with the answer: a rough one
             record["counted"] = "roughly, from the size"
         if answer.status == 200:
+            # the window the model server reports for this model, once it has answered for it (check_window)
+            check_window(model, self.headers.get("Authorization"))
+            limit = limit_for(model)
             if answer.prompt() is not None:
+                sent = len(data) - picture_bytes(system + view)
+                if (not record.get("cleared") and not conv.dropping and conv.rate_tokens > 0
+                        and sent - conv.rate_bytes >= GROWN_BYTES and answer.prompt() <= conv.rate_tokens):
+                    # The request grew, and the model server counted no more than for the one before: the sign of a
+                    # server that drops the oldest messages to fit its window (Ollama does so without an error,
+                    # and its count is that of what it kept). Then the limit is never reached, and the model no
+                    # longer reads the task. Said once for each session; nothing is changed.
+                    conv.dropping = True
+                    log({"event": "count stopped", "conv": conv.key, "bytes_before": conv.rate_bytes, "bytes": sent,
+                         "prompt_before": conv.rate_tokens, "prompt": answer.prompt(), "limit": limit})
+                    say("session %s: the request grew by %d bytes, and the model server counted %d tokens, no more than the %d "
+                        "of the request before. It may be dropping the oldest messages to fit its context window (Ollama does "
+                        "so without an error), the task first. Set the limit (SMALL_HOURS_LIMIT, --limit; now %d) to about "
+                        "three quarters of the window it really has." % (conv.key, sent - conv.rate_bytes, answer.prompt(),
+                                                                        conv.rate_tokens, limit))
                 # the rate at which the next request of this conversation is reckoned (reckon)
-                conv.rate_bytes, conv.rate_tokens = len(data) - picture_bytes(system + view), answer.prompt()
+                conv.rate_bytes, conv.rate_tokens = sent, answer.prompt()
                 record["prompt"] = answer.prompt()
             first = conv.base is None
             if first:
                 conv.base = conv.tokens
             # what this request took by itself: a long answer to a small request is no sign of a full memory
             held = answer.prompt() if answer.prompt() is not None else conv.tokens
-            if not conv.alone and not ALWAYS and held >= LIMIT and (first or record.get("cleared")):
+            if not conv.alone and not ALWAYS and held >= limit and (first or record.get("cleared")):
                 # The tool's own text and the task go on at every clear. Where they alone fill the memory, or
                 # where a request is as large as the limit right after a clear, a clear frees too little and
                 # the next one would follow at once, each at the price of a request for notes. Such a
                 # conversation is left alone from here on: it goes on as it would without the proxy.
                 conv.alone = True
-                log({"event": "left alone", "conv": conv.key, "tokens": held, "limit": LIMIT,
-                     "why": "the session's first request fills the memory by itself" if first
-                            else "right after a clear the memory was as full as the limit again"})
-            if not conv.alone and (ALWAYS or conv.tokens >= LIMIT):
+                why = ("the session's first request fills the memory by itself" if first
+                       else "right after a clear the memory was as full as the limit again")
+                log({"event": "left alone", "conv": conv.key, "tokens": held, "limit": limit, "why": why})
+                say("session %s: left alone from here on (%s: %d tokens, the limit is %d); its requests go on as they come"
+                    % (conv.key, why, held, limit))
+            if not conv.alone and (ALWAYS or conv.tokens >= limit):
                 conv.full = True
         record.update({"replaced": len(conv.ids), "sent_messages": len(view), "bytes_sent": len(data), "status": answer.status,
                        "tokens": conv.tokens, "full": conv.full, "clears": conv.clears, "secs": round(time.time() - t0, 2)})
@@ -1582,21 +1666,140 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         http.server.HTTPServer.server_bind(self)
 
 
-def server_window():
-    """The window the model server reports, in tokens, or None where it does not say. Asked once, at
-    the start, and only where SMALL_HOURS_LIMIT is not set. llama.cpp's server says it at /props."""
+# ---- the context window the model server reports --------------------------------------------------------
+# Where model servers report the window they run a model with (not the largest it could take), in the
+# order they are asked: llama.cpp's server at /props (one model to a server); Ollama at /api/ps and LM
+# Studio at /api/v1/models, each only for a model that is loaded; vLLM at /v1/models.
+WINDOW_PATHS = ("/props", "/api/ps", "/api/v1/models", "/v1/models")
+MODELS_CHECKED = 64             # the most models whose window is asked (check_window); the others keep the limit
+window_lock = threading.Lock()
+model_limits = {}               # the limit for sessions that use each model, once its window was asked (check_window)
+
+
+def upstream_json(path, auth=None):
+    """The model server's answer to GET PATH, as JSON; None where it is no 200, or no JSON. OSError where
+    the model server does not answer at all. One of Small Hours' own requests (with the request for the
+    notes): it names itself as the User-Agent, which no request of the agent's carries on, and it carries
+    the agent's key for the model server (AUTH, its Authorization header) where there is one."""
+    conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=10)
+    headers = {"User-Agent": "small-hours/" + __version__, "Accept": "application/json"}
+    if auth:
+        headers["Authorization"] = auth
     try:
-        conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=10)
-        conn.request("GET", "/props")
+        conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
-        body = resp.read(1024 * 1024)
-        conn.close()
-        if resp.status != 200:
-            return None
-        window = (json.loads(body.decode("utf-8")).get("default_generation_settings") or {}).get("n_ctx")
-        return window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None
-    except Exception:       # no answer, another server, another shape: it did not say
+        status, body = resp.status, resp.read(4 * 1024 * 1024)
+    except http.client.HTTPException:
         return None
+    finally:
+        conn.close()
+    if status != 200:
+        return None
+    try:
+        return json.loads(body.decode("utf-8"))
+    except ValueError:
+        return None
+
+
+def listed(obj, key):
+    """The objects listed under KEY of a JSON object; none where there is no such list."""
+    value = obj.get(key) if isinstance(obj, dict) else None
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def windows_in(path, body):
+    """The windows that a model server's answer to GET PATH reports, as a list of (names, window): the
+    names of the model the window is for, or None for whichever model the server has."""
+    count, found = Answer.count, []
+    if path == "/props":
+        settings = body.get("default_generation_settings") if isinstance(body, dict) else None
+        window = count(settings.get("n_ctx")) if isinstance(settings, dict) else None
+        if window:
+            found.append((None, window))
+    elif path == "/api/ps":
+        for m in listed(body, "models"):
+            if count(m.get("context_length")):
+                found.append(({n for n in (m.get("name"), m.get("model")) if isinstance(n, str)}, m["context_length"]))
+    elif path == "/api/v1/models":
+        for m in listed(body, "models"):
+            for instance in listed(m, "loaded_instances"):
+                config = instance.get("config")
+                window = count(config.get("context_length")) if isinstance(config, dict) else None
+                if window:
+                    found.append(({n for n in (instance.get("id"), m.get("key")) if isinstance(n, str)}, window))
+    else:
+        for m in listed(body, "data"):
+            if count(m.get("max_model_len")):
+                found.append(({m["id"]} if isinstance(m.get("id"), str) else set(), m["max_model_len"]))
+    return found
+
+
+def same_model(a, b):
+    """Whether two names name the same model: the same name, or one with Ollama's tag :latest and one without."""
+    def plain(name):
+        return name[:-len(":latest")] if name.endswith(":latest") else name
+    return plain(a) == plain(b)
+
+
+def server_window(model="", auth=None):
+    """The context window, in tokens, that the model server reports for MODEL (the "model" of the agent's
+    requests; empty: any model it has), asked at each path of WINDOW_PATHS in turn until one reports a
+    window: (window, the path) or (None, why not). For a model by name, only a window reported for that
+    name or for whichever model the server has counts; without a name, the smallest one reported. AUTH:
+    the agent's key for the model server, where it sends one."""
+    for path in WINDOW_PATHS:
+        try:
+            body = upstream_json(path, auth)
+        except OSError as e:
+            return None, "it does not answer: %s" % (e.strerror or type(e).__name__)
+        found = windows_in(path, body)
+        if found and model:
+            found = [(names, window) for names, window in found if names is None or any(same_model(model, n) for n in names)]
+            if not found:
+                return None, "it reports none for %s at %s" % (model, path)
+        if found:
+            return min(window for names, window in found), path
+    return None, "asked at %s" % ", ".join(WINDOW_PATHS)
+
+
+def limit_for(model):
+    """The limit for sessions whose requests name MODEL: as check_window set it, else SMALL_HOURS_LIMIT's."""
+    return model_limits.get(model, LIMIT)
+
+
+def check_window(model, auth=None):
+    """Once for each model the agent's requests name, after the model server's first answer to one of
+    them (Ollama and LM Studio report the window of a model only while it is loaded): the window the
+    model server reports for that model, and from it the limit for the sessions that use it. Where
+    SMALL_HOURS_LIMIT is not set, that limit is three quarters of the window. Where it is set, it
+    stays, unless it is not below the window: then it is lowered to three quarters of it. A limit at or
+    above the window is never reached where a server drops the oldest messages to make a request fit
+    (Ollama does so without an error), and the memory would never be cleared. Each check is a line of
+    the record, and a limit that changes a line on the console too. AUTH: the agent's key for the model
+    server, where it sends one (upstream_json)."""
+    with window_lock:
+        if model in model_limits or len(model_limits) >= MODELS_CHECKED:
+            return
+        window, at = server_window(model, auth)
+        limit = LIMIT
+        if window is not None and (not LIMIT_GIVEN or LIMIT >= window):
+            limit = max(1, window * 3 // 4)
+        model_limits[model] = limit
+    entry = {"event": "window", "model": model[:200], "window": window, "limit": limit}
+    entry.update({"at": at} if window is not None else {"why": at})
+    if limit != LIMIT:
+        entry["was"] = LIMIT
+        say("the limit for %s is %d tokens: three quarters of the window of %d tokens that the model server reports at %s "
+            "(it was %s%s)" % (model or "the model", limit, window, at, LIMIT, ", not below that window" if LIMIT_GIVEN else ""))
+    log(entry)
+
+
+class HelpFormat(argparse.RawDescriptionHelpFormatter):
+    """--help as argparse lays it out, except that a line is never broken at a hyphen: a name such as
+    X-Small-Hours-Session or small-hours.jsonl stays whole."""
+
+    def _split_lines(self, text, width):
+        return textwrap.wrap(" ".join(text.split()), width, break_on_hyphens=False)
 
 
 def main():
@@ -1604,33 +1807,41 @@ def main():
     until it is stopped."""
     global LIMIT                # where it is not set, it is taken from the model server's window here
     parser = argparse.ArgumentParser(
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=HelpFormat,
         description="Small Hours %s: a proxy between an agent tool and an OpenAI-compatible model server\n"
                     "that keeps one agent job going past the model's context window." % __version__,
         epilog=SETTINGS_HELP)
     parser.add_argument("--version", action="version", version="small-hours " + __version__)
-    parser.parse_args()
+    for option, name, takes, what in OPTIONS:
+        parser.add_argument(option, dest=name, metavar=takes, help="%s: %s" % (name, what.replace("%", "%%")))
+    args = parser.parse_args()
+    GIVEN.update({name: getattr(args, name) for _, name, _, _ in OPTIONS if getattr(args, name) is not None})
+    if GIVEN:
+        read_settings()
     if SETTING_ERRORS:
         for line in SETTING_ERRORS:
             print("Small Hours: " + line, file=sys.stderr)
         sys.exit(2)
-    limit_from = "SMALL_HOURS_LIMIT"
+    limit_from, window, window_at = given_as("SMALL_HOURS_LIMIT"), None, None
     if LIMIT is None:
-        window = server_window()
+        window, window_at = server_window()
         if window is None:
-            print("Small Hours: SMALL_HOURS_LIMIT is not set, and the model server at %s:%d did not say how large its window is." % (UP_HOST, UP_PORT), file=sys.stderr)
-            print("Set SMALL_HOURS_LIMIT to the count of tokens from which the window counts as full: about three quarters of the", file=sys.stderr)
-            print("window your model server really has. A limit above the real window means that the memory is never cleared.", file=sys.stderr)
+            print("Small Hours: SMALL_HOURS_LIMIT is not set, and the model server at %s:%d did not report its context window (%s)."
+                  % (UP_HOST, UP_PORT, window_at), file=sys.stderr)
+            print("Ollama and LM Studio report it only for a model that is loaded: load the model first, or set SMALL_HOURS_LIMIT", file=sys.stderr)
+            print("(--limit) to the count of tokens from which the window counts as full: about three quarters of the window your", file=sys.stderr)
+            print("model server really has. Where the server does not report its window, a limit above it means that the memory", file=sys.stderr)
+            print("is never cleared.", file=sys.stderr)
             sys.exit(2)
         LIMIT = window * 3 // 4
-        limit_from = "three quarters of the window of %d tokens that the model server reports" % window
+        limit_from = "three quarters of the window of %d tokens that the model server reports at %s" % (window, window_at)
     try:
         if not LOG_GIVEN:
             os.makedirs(os.path.dirname(LOG), mode=0o700, exist_ok=True)     # the folder is the user's alone
         # that the record can be written, before anything else is made (the state's folder lies beside it)
         os.close(os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600))
     except OSError as e:
-        print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
+        print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG (--log) to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
         sys.exit(2)
     if STATE is not None:
         try:
@@ -1639,34 +1850,35 @@ def main():
             os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
             os.remove(probe)
         except OSError as e:
-            print("Small Hours: the sessions' state cannot be kept in %s (%s). Set SMALL_HOURS_STATE to a folder it can write, "
+            print("Small Hours: the sessions' state cannot be kept in %s (%s). Set SMALL_HOURS_STATE (--state) to a folder it can write, "
                   "or to off." % (STATE, e.strerror or e), file=sys.stderr)
             sys.exit(2)
         try:
             lock_state()            # held until the process ends
         except OSError:
-            print("Small Hours: another Small Hours keeps its sessions in %s. Give each one its own SMALL_HOURS_LOG (its sessions "
-                  "are kept beside its record), or its own SMALL_HOURS_STATE." % STATE, file=sys.stderr)
+            print("Small Hours: another Small Hours keeps its sessions in %s. Give each one its own SMALL_HOURS_LOG (--log; its "
+                  "sessions are kept beside its record), or its own SMALL_HOURS_STATE (--state)." % STATE, file=sys.stderr)
             sys.exit(2)
     try:
         server = Server((ADDR, PORT), Handler)
     except OSError as e:
-        print("Small Hours: it cannot listen on %s:%d (%s). Another program may have the port: set SMALL_HOURS_PORT to a free one."
+        print("Small Hours: it cannot listen on %s:%d (%s). Another program may have the port: set SMALL_HOURS_PORT (--port) to a free one."
               % (ADDR, PORT, e.strerror or e), file=sys.stderr)
         sys.exit(2)
     try:
         log({"event": "start", "version": __version__, "addr": ADDR, "port": PORT, "upstream": "%s:%d" % (UP_HOST, UP_PORT), "limit": LIMIT,
              "limit_from": limit_from, "tries": TRIES, "always": ALWAYS, "result_chars": RESULT_CHARS, "session_header": SESSION_HEADER,
-             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE, "timeout": TIMEOUT})
+             "pass": pass_shown(PASS), "state": STATE or "off", "keepalive": KEEPALIVE, "timeout": TIMEOUT,
+             **({"window": window, "window_at": window_at} if window is not None else {})})
     except OSError as e:
-        print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
+        print("Small Hours: the record cannot be written at %s (%s). Set SMALL_HOURS_LOG (--log) to a file it can write." % (LOG, e.strerror or e), file=sys.stderr)
         sys.exit(2)
     kept = "sessions not kept (SMALL_HOURS_STATE is off)"
     if STATE is not None:
         try:
             restored, deleted = load_state()
         except OSError as e:
-            print("Small Hours: the sessions' state cannot be read from %s (%s). Set SMALL_HOURS_STATE to a folder it can read "
+            print("Small Hours: the sessions' state cannot be read from %s (%s). Set SMALL_HOURS_STATE (--state) to a folder it can read "
                   "and write, or to off." % (STATE, e.strerror or e), file=sys.stderr)
             sys.exit(2)
         log({"event": "state", "folder": STATE, "restored": restored, "deleted": deleted})

@@ -1,0 +1,28 @@
+{
+  "providers": {
+    "small-hours": {
+      "name": "Model server, through Small Hours",
+      "baseUrl": "http://127.0.0.1:8098/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": true,
+        "supportsStrictMode": false,
+        "maxTokensField": "max_tokens"
+      },
+      "models": [
+        {
+          "id": "your-model",
+          "name": "Your model, through Small Hours",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 65536,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}

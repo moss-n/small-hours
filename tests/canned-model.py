@@ -27,9 +27,19 @@ With 3 or more it never hands its notes over.
 
 Its token count is a quarter of the request's bytes, and 12 for the answer. Standard library only.
 
+With CANNED_WINDOW=N it has a context window of N tokens, and CANNED_REPORTS says where it reports
+it, as one of four model servers does: "props" (llama.cpp's server: /props), "ps" (Ollama: /api/ps,
+for each model that has had a chat request, as Ollama lists the models it has loaded), "lmstudio"
+(LM Studio: /api/v1/models, likewise), "vllm" (vLLM: /v1/models, for CANNED_MODEL); anything else:
+nowhere. CANNED_ALSO=name:N,... lists more models with their windows from the start (a model that
+another program loaded). With CANNED_DROP=1 a request over the window is not refused: the oldest
+messages are dropped until the rest fits (the system messages and the newest message stay), and the
+count is that of what is kept, as Ollama does it without an error.
+
   CANNED_ADDR (127.0.0.1)  CANNED_PORT (8099)  CANNED_MODEL (canned-model)
   CANNED_LOG (canned-model.jsonl in the system's folder for temporary files)
   CANNED_STEPS (0: off)  CANNED_STRAY (0: off; needs CANNED_STEPS)
+  CANNED_WINDOW (0: none)  CANNED_REPORTS (nowhere)  CANNED_ALSO (none)  CANNED_DROP (0: off)
 """
 import http.server
 import json
@@ -37,6 +47,7 @@ import os
 import socketserver
 import sys
 import tempfile
+import threading
 import time
 
 ADDR = os.environ.get("CANNED_ADDR", "127.0.0.1")
@@ -58,9 +69,46 @@ try:
     STRAY = max(0, min(5, int(os.environ.get("CANNED_STRAY") or 0)))
 except ValueError:
     STRAY = 0
+try:
+    WINDOW = max(0, int(os.environ.get("CANNED_WINDOW") or 0))
+except ValueError:
+    WINDOW = 0
+REPORTS = os.environ.get("CANNED_REPORTS", "").strip().lower()
+DROP = os.environ.get("CANNED_DROP", "") == "1"
+ALSO = []                                   # (name, window) of the models another program loaded
+for entry in os.environ.get("CANNED_ALSO", "").split(","):
+    name, _, window = entry.strip().rpartition(":")
+    if name and window.isdigit():
+        ALSO.append((name, int(window)))
 served = 0                                  # calls handed out so far as steps of the longer job
 noted = 0                                   # times it handed its notes over
 strayed = 0                                 # times it called a command where it was asked for its notes
+loaded = []                                 # the models that have had a chat request, in that order
+loaded_lock = threading.Lock()
+
+
+def reported():
+    """(name, window) of each model whose window it reports."""
+    with loaded_lock:
+        names = [MODEL] if REPORTS == "vllm" else list(loaded)
+    return [(n, WINDOW) for n in names] + ALSO
+
+
+def kept_for_window(req):
+    """The messages a model server that drops the oldest ones keeps of this request: the system messages
+    and the longest run of the newest that fits into the window, the newest message at the least."""
+    msgs = req.get("messages") or []
+    system = [m for m in msgs if m.get("role") == "system"]
+    rest = [m for m in msgs if m.get("role") != "system"]
+    start = max(0, len(rest) - 1)
+    while start > 0 and size_of(req, system + rest[start - 1:]) <= WINDOW:
+        start -= 1
+    return system + rest[start:]
+
+
+def size_of(req, messages):
+    """The count of tokens of the request with these messages: a quarter of its bytes."""
+    return len(json.dumps({**req, "messages": messages}, separators=(",", ":")).encode()) // 4
 
 
 def pick_shell_tool(tools, command):
@@ -159,9 +207,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.split("?")[0].rstrip("/") in ("/v1/models", "/models"):
-            self.send_json(200, {"object": "list", "data": [
-                {"id": MODEL, "object": "model", "created": 0, "owned_by": "canned"}]})
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/v1/models", "/models"):
+            data = [{"id": MODEL, "object": "model", "created": 0, "owned_by": "canned"}]
+            if WINDOW and REPORTS == "vllm":
+                data = [{"id": n, "object": "model", "created": 0, "owned_by": "canned", "root": n, "max_model_len": w}
+                        for n, w in reported()]
+            self.send_json(200, {"object": "list", "data": data})
+        elif WINDOW and REPORTS == "props" and path == "/props":
+            self.send_json(200, {"default_generation_settings": {"n_ctx": WINDOW}, "total_slots": 1})
+        elif WINDOW and REPORTS == "ps" and path == "/api/ps":
+            self.send_json(200, {"models": [{"name": n, "model": n, "size": 0, "digest": "", "expires_at": "", "size_vram": 0,
+                                             "context_length": w} for n, w in reported()]})
+        elif WINDOW and REPORTS == "lmstudio" and path == "/api/v1/models":
+            # a model that is not loaded lists the largest window it could take, which is not its window
+            models = [{"type": "llm", "key": n, "loaded_instances": [{"id": n, "config": {"context_length": w}}],
+                       "max_context_length": 262144} for n, w in reported()]
+            self.send_json(200, {"models": models + [{"type": "llm", "key": "a-model-not-loaded", "loaded_instances": [],
+                                                      "max_context_length": 262144}]})
         else:
             self.send_json(404, {"error": {"message": "canned model: no such path"}})
 
@@ -179,8 +242,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         ans = answer_for(req)
         model = req.get("model") or MODEL
-        usage = {"prompt_tokens": max(1, len(raw) // 4), "completion_tokens": 12,
-                 "total_tokens": max(1, len(raw) // 4) + 12}
+        with loaded_lock:
+            if model not in loaded:
+                loaded.append(model)
+        prompt = max(1, len(raw) // 4)
+        if WINDOW and DROP and prompt > WINDOW:
+            prompt = size_of(req, kept_for_window(req))
+        usage = {"prompt_tokens": prompt, "completion_tokens": 12, "total_tokens": prompt + 12}
         base = {"id": "chatcmpl-canned", "created": int(time.time()), "model": model}
         if "tool" in ans:
             name, args = ans["tool"]
