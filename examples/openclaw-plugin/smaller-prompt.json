@@ -1,0 +1,39 @@
+{
+  "agents": {
+    "defaults": {
+      "skills": [],
+      "contextInjection": "never"
+    }
+  },
+  "skills": {
+    "allowBundled": []
+  },
+  "plugins": {
+    "entries": {
+      "memory-core": {
+        "enabled": false
+      }
+    }
+  },
+  "memory": {
+    "search": {
+      "enabled": false
+    }
+  },
+  "tools": {
+    "allow": ["read", "write", "edit", "exec", "process"],
+    "deny": ["secrets", "apply_patch"],
+    "toolSearch": false,
+    "elevated": {
+      "enabled": false
+    },
+    "web": {
+      "search": {
+        "enabled": false
+      },
+      "fetch": {
+        "enabled": false
+      }
+    }
+  }
+}

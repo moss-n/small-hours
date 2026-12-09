@@ -3,6 +3,33 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.6.0 (not released)
+
+- **A plugin for OpenClaw.** The folder `openclaw-plugin/` holds the method as a plugin for
+  OpenClaw's context-engine slot: one JavaScript file with no dependency, installed with
+  `openclaw plugins install`. It needs neither the proxy nor Python. When OpenClaw asks for a
+  compaction, the plugin asks the model for its notes, and from then on the model is sent one
+  message in place of what came before: what the user wrote, word for word, the notes, and the next
+  action. OpenClaw's own record of the conversation is not changed. It works in sessions that run
+  through OpenClaw's Gateway, and has been tested with OpenClaw 2026.10.10. Its page,
+  `openclaw-plugin/README.md`, says what it does, what it does not do, and how it differs from the
+  proxy. Its checks are `tests/test_openclaw_plugin.mjs`, which needs Node 20 or later and nothing
+  else; the Python tests run them where Node is found.
+- **A setup page for every way.** `SETUP.md` takes each way of running Small Hours step by step
+  (the plugin; the proxy in front of OpenClaw, Pi, OpenCode or another agent), each step with a
+  check, what happens where it is skipped, and how to undo it, and says for each statement whether
+  it was run with a model, run against a stand-in for one, or read in the agent's documentation.
+  It is written so that a coding assistant can carry it out. The README begins with the ways and
+  which to pick.
+- **Example configuration files for OpenClaw**, in `examples/`: `openclaw-plugin/openclaw.json` and
+  `openclaw-plugin/smaller-prompt.json` for the plugin, and `openclaw-proxy/openclaw.json` for the
+  proxy in front of OpenClaw. Behind the proxy OpenClaw has to be told a context window that its
+  own count never reaches: told the real one, it compacts its history by itself, and Small Hours
+  then hands OpenClaw's summary on as the task.
+- The guide no longer says that nothing is summarized. The task is never summarized; what the model
+  keeps of its own work is what it wrote into its notes.
+- The proxy's behaviour and the texts the model reads are unchanged.
+
 ## 0.5.0 (2026-12-08)
 
 - **Follow a session, and send it a message.** `small-hours watch` shows a session as it goes: what

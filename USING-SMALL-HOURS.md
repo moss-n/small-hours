@@ -8,6 +8,11 @@ Installed as a package (from its release on GitHub, with the line in the README'
 proxy is the command `small-hours` and the self-test the command `small-hours-try`; the files run the
 same way with `python3 small_hours.py` and `python3 small_hours_try.py`.
 
+This is the guide to the proxy. For OpenClaw there is also a plugin, which does the same inside
+OpenClaw and needs neither the proxy nor Python: [openclaw-plugin/README.md](openclaw-plugin/README.md).
+[SETUP.md](SETUP.md) takes every way of running Small Hours step by step, with a check for each
+step.
+
 ## What it is
 
 A model with a context window of 32,000 to 64,000 tokens fills it within ten minutes of real work.
@@ -15,9 +20,10 @@ Small Hours is a proxy that lets one session continue past that point, with the 
 unchanged. It sits between the agent and the model server. When the context reaches the token limit,
 it asks the model for notes, in a request of its own that can be answered with nothing but the notes
 and a next step. From then on it sends the model server the task, verbatim, and those notes in place
-of the earlier history. The agent keeps sending its full history and is not told. Nothing is
-summarized. A person, or a program, can follow each session as it runs and send it a message,
-which the model receives with its next request and keeps across every clear.
+of the earlier history. The agent keeps sending its full history and is not told. The task is never
+summarized: it goes back to the model word for word. What the model keeps of its own work is what
+it wrote into its notes. A person, or a program, can follow each session as it runs and send it a
+message, which the model receives with its next request and keeps across every clear.
 
 This works only if four things are right. Four different parties do them, and only the first behaves
 the same way every time:
@@ -316,11 +322,11 @@ OpenCode that do so.
 |---|---|---|
 | Where Small Hours runs | Inside the isolated environment, beside the agent: in a container of its own, or under a user account of its own (above). `small-hours`, or `python3 -I small_hours.py`, with its settings as options or in the environment | The agent can then neither read the record nor stop or modify Small Hours. In the tested configuration it ran as a service inside the agent's virtual machine, under a different user account from the agent's. Run one Small Hours per record: a second one with the same record (and so the same state folder) does not start. |
 | `SMALL_HOURS_UPSTREAM`, `--upstream` | `host:port` of the model server; `127.0.0.1:8080`, where llama.cpp's server listens by default, when not set | Plain HTTP, one address. `http://` before it and a slash after it are accepted; `https://` and a path are not. Small Hours forwards each request to the path the agent used. Ollama listens on port 11434. |
-| The agent's endpoint | `http://127.0.0.1:8098/v1` (or whatever path it had), in place of the model server's | Pi: `baseUrl` of the provider in `~/.pi/agent/models.json`. OpenCode 2.3.2: `baseURL` in the provider's `settings` in `opencode.json`. Check the names against your version; `examples/` has both files whole. |
+| The agent's endpoint | `http://127.0.0.1:8098/v1` (or whatever path it had), in place of the model server's | Pi: `baseUrl` of the provider in `~/.pi/agent/models.json`. OpenCode 2.3.2: `baseURL` in the provider's `settings` in `opencode.json`. OpenClaw 2026.10.10: `baseUrl` of a provider under `models.providers`. Check the names against your version; `examples/` has the files whole. |
 | `SMALL_HOURS_LIMIT`, `--limit` | **The context window the model server really has, minus room for one more response and for the request for the notes.** For a window of 65,536: 49,152. When not set, Small Hours asks the model server for its window at startup and takes three quarters of it, and once a model has answered, three quarters of that model's own window (section 1). llama.cpp's server, Ollama, LM Studio and vLLM report their window; Ollama and LM Studio only while a model is loaded, so start Small Hours after the model is loaded, or set the limit. In front of llama.cpp's server in router mode, Small Hours starts with no model loaded too, and each model's limit comes after its first response: until then a session is cleared only where the model server turns a request down for want of room. A server that reports none needs the number from you, and Small Hours does not start without it. A limit that is set is checked against the window too: at or above it, it is lowered to three quarters of it. | Before the request that reaches the limit is forwarded, one more is sent (the notes), which holds the whole context, the instruction and the notes' response: the limit leaves room for that. At 49,152 the largest such request took about 54,600 tokens with its response. Do not set it lower than necessary: every clear costs a request for the notes, a minute or more, and at half that limit the same job was cleared four times as often. There is no built-in number: a limit above the real window would mean that no clear ever happens, and nothing would say so. Hence the check against the window the server reports, and the warning where it reports none (section 1). |
-| The agent's built-in compaction | **Off.** Pi 1.6.0: `"compaction": {"enabled": false}` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"compaction": {"auto": false, "background": false}` | The agent's summary is a request with another first message, which Small Hours takes for another conversation. And an agent that compacts at about Small Hours' limit gets there first: Pi compacts at its window minus 16,384, which is 49,152 at 65,536. |
-| The agent's timeouts | Longer than the notes take: half an hour in the tested configuration. Pi 1.6.0: `"httpIdleTimeoutMs": 1800000` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"headerTimeout": 1800000` and `"chunkTimeout": 1800000` in the provider's `settings` in `opencode.json` (milliseconds) | The agent's request waits while the notes are written. Whether the keep-alive lines reset an agent's timeout depends on whether it counts bytes or only whole events; a request for a whole response receives no lines at all. A timeout longer than the notes take works either way. |
-| The window the agent is told | What the model server has. Leave it. | With its compaction off, the agent's own history grows far past that window and it keeps sending it: Pi 1.6.0 and OpenCode 2.3.2 both did, up to 1.5 million bytes per request. An agent that refuses to send more than the window it believes in would stop there; that is not tested. |
+| The agent's built-in compaction | **Off.** Pi 1.6.0: `"compaction": {"enabled": false}` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"compaction": {"auto": false, "background": false}`. OpenClaw 2026.10.10: `"compaction": {"enabled": false}` under `agents.defaults`, which is not enough by itself: see "The window the agent is told" | The agent's summary is a request with another first message, which Small Hours takes for another conversation. And an agent that compacts at about Small Hours' limit gets there first: Pi compacts at its window minus 16,384, which is 49,152 at 65,536. |
+| The agent's timeouts | Longer than the notes take: half an hour in the tested configuration. Pi 1.6.0: `"httpIdleTimeoutMs": 1800000` in `~/.pi/agent/settings.json`. OpenCode 2.3.2: `"headerTimeout": 1800000` and `"chunkTimeout": 1800000` in the provider's `settings` in `opencode.json` (milliseconds). OpenClaw 2026.10.10: `"timeoutSeconds": 1800` in the provider (seconds) | The agent's request waits while the notes are written. Whether the keep-alive lines reset an agent's timeout depends on whether it counts bytes or only whole events; a request for a whole response receives no lines at all. A timeout longer than the notes take works either way. |
+| The window the agent is told | What the model server has. Leave it. **OpenClaw is the exception:** tell it a window that its own count never reaches (`"contextWindow": 1000000000` in the example file) | With its compaction off, the agent's own history grows far past that window and it keeps sending it: Pi 1.6.0 and OpenCode 2.3.2 both did, up to 1.5 million bytes per request. An agent that refuses to send more than the window it believes in would stop there; that is not tested. OpenClaw 2026.10.10 counts its history itself, and when its count passes the window it was told, it compacts that history by itself, with its compaction off too: Small Hours then hands OpenClaw's summary on as the task. Told a window it never reaches, it sends its whole history as the others do (run against a stand-in for the model, not with a model). |
 | `SMALL_HOURS_RESULT_CHARS`, `--result-chars` | 12,000 by default. `0` turns the cap off. | One tool result larger than the room left ends a session at the model server. 12,000 characters are about 3,500 tokens. |
 | A limit on thinking, if the model thinks | 2,048 tokens per response, with a sentence inserted where the thinking is cut. Every tested run used it (llama.cpp, `LLAMA_ARG_THINK_BUDGET=2048` and `LLAMA_ARG_THINK_BUDGET_MESSAGE`). | A small model reasons at length, and the agent sends earlier thinking back: about a quarter of a full context was the model's own earlier thinking. A recommendation, not a requirement of Small Hours. |
 | A model server that acts on `"tool_choice": "required"` and `chat_template_kwargs` | llama.cpp started with `--jinja` acts on both. Ollama (0.40) accepts both and acts on neither. | The first makes the response to the request for the notes the notes and nothing else. The second turns thinking off for that one request. Where the server acts on neither, the model is asked but not held, and it thinks before it writes its notes; in a short test with Ollama and a model of 9 billion parameters the notes still came at the first attempt every time. A server that rejects such a request outright is not tested. `small-hours-try` shows within a minute or two how your server and model do (section 5). |
@@ -604,9 +610,11 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
 - **The model stops when its checks pass**, and does no more than they require (section 3).
 - **Not tested:** macOS, a real job on a model server other than llama.cpp (Ollama has had the
   synthetic job only; LM Studio and vLLM nothing but the stub model server of the tests, which
-  answers as their documentation and error messages describe), a third agent, a job of more than two
-  hours, a person typing in the middle, two sessions at once, an agent that returns pictures. A
-  restart in the middle of a job, the keep-alive lines, and the views and messages of `small-hours
-  watch` and `small-hours tell` have been tested against the stub model server of the tests only, not
-  yet with Pi, OpenCode and a real model: whether a model keeps to such a message through a job is
-  not yet known.
+  answers as their documentation and error messages describe), a third agent with a model (OpenClaw
+  2026.10.10 behind the proxy has been run against a stand-in for the model only; its plugin, which
+  is not the proxy, has run the long job with the model: the README's tested configuration), a job
+  of more than two hours, a person typing in the middle, two sessions at once, an agent that
+  returns pictures. A restart in the middle of a job, the keep-alive lines, and the views and
+  messages of `small-hours watch` and `small-hours tell` have been tested against the stub model
+  server of the tests only, not yet with Pi, OpenCode and a real model: whether a model keeps to
+  such a message through a job is not yet known.

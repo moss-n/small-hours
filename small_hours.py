@@ -82,7 +82,7 @@ except ImportError:
     fcntl = None
     import msvcrt           # the same on Windows
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 # ---- the settings ---------------------------------------------------------------------------------
 # Read from the environment when the file is loaded, and again in main() where the command line gives

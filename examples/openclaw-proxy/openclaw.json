@@ -1,0 +1,47 @@
+{
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "small-hours": {
+        "baseUrl": "http://127.0.0.1:8098/v1",
+        "apiKey": "none",
+        "api": "openai-completions",
+        "timeoutSeconds": 1800,
+        "request": {
+          "allowPrivateNetwork": true
+        },
+        "models": [
+          {
+            "id": "your-model",
+            "name": "Your model, through Small Hours",
+            "contextWindow": 1000000000,
+            "maxTokens": 8192,
+            "compat": {
+              "supportsTools": true,
+              "toolSchemaProfile": "llamacpp",
+              "supportsReasoningEffort": false
+            }
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "small-hours/your-model"
+      },
+      "compaction": {
+        "enabled": false
+      },
+      "heartbeat": {
+        "every": "0m"
+      }
+    }
+  },
+  "tools": {
+    "exec": {
+      "timeoutSeconds": 10800
+    }
+  }
+}

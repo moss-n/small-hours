@@ -1,0 +1,61 @@
+{
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "local": {
+        "baseUrl": "http://127.0.0.1:8080/v1",
+        "apiKey": "none",
+        "api": "openai-completions",
+        "timeoutSeconds": 900,
+        "request": {
+          "allowPrivateNetwork": true
+        },
+        "models": [
+          {
+            "id": "your-model",
+            "name": "Your model",
+            "contextWindow": 65536,
+            "maxTokens": 8192,
+            "compat": {
+              "supportsTools": true,
+              "toolSchemaProfile": "llamacpp",
+              "supportsReasoningEffort": false,
+              "supportsUsageInStreaming": true
+            }
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "local/your-model"
+      },
+      "compaction": {
+        "timeoutSeconds": 900
+      },
+      "heartbeat": {
+        "every": "0m"
+      }
+    }
+  },
+  "plugins": {
+    "entries": {
+      "small-hours": {
+        "enabled": true,
+        "config": {
+          "notesTokens": 8192
+        }
+      }
+    },
+    "slots": {
+      "contextEngine": "small-hours"
+    }
+  },
+  "tools": {
+    "exec": {
+      "timeoutSeconds": 10800
+    }
+  }
+}

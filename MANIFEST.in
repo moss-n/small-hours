@@ -1,3 +1,4 @@
-include CHANGELOG.md USING-SMALL-HOURS.md architecture.svg
-recursive-include tests *.py
+include CHANGELOG.md USING-SMALL-HOURS.md SETUP.md architecture.svg
+recursive-include tests *.py *.mjs
 recursive-include examples *.json *.md
+recursive-include openclaw-plugin *.js *.json *.md LICENSE

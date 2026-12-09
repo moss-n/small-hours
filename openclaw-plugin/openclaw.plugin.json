@@ -1,0 +1,44 @@
+{
+  "id": "small-hours",
+  "name": "Small Hours",
+  "description": "At a full window the model writes its notes, and goes on from what the user wrote and those notes. OpenClaw's own record of the conversation is not changed.",
+  "version": "0.6.0",
+  "kind": "context-engine",
+  "contextEngineIds": [
+    "small-hours"
+  ],
+  "categories": [
+    "other"
+  ],
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "notesAttempts": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10,
+        "description": "How often the model is asked for its notes before a clear goes on without them. Default: 3."
+      },
+      "notesTokens": {
+        "type": "integer",
+        "minimum": 256,
+        "maximum": 32768,
+        "description": "The most tokens of one answer with the notes, the model's thinking included. Default: 4096."
+      },
+      "laterChars": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000,
+        "description": "The most characters of the user's messages after the first that a clear hands over, the newest first. The first message is always handed over whole. Default: 8000; 0 means the default."
+      },
+      "record": {
+        "type": "string",
+        "description": "The file every request for the notes and every clear is written to, one JSON object a line. Default: small-hours/record.jsonl in the agent's folder."
+      }
+    }
+  }
+}

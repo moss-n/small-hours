@@ -1,0 +1,30 @@
+{
+  "name": "small-hours-openclaw",
+  "version": "0.6.0",
+  "description": "Small Hours as a context engine for OpenClaw: at a full window the model writes its notes, and goes on from what the user wrote and those notes.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/moss-n/small-hours",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moss-n/small-hours.git",
+    "directory": "openclaw-plugin"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.10.10",
+      "minGatewayVersion": "2026.10.10"
+    },
+    "build": {
+      "openclawVersion": "2026.10.10",
+      "pluginSdkVersion": "2026.10.10"
+    },
+    "install": {
+      "minHostVersion": ">=2026.10.10"
+    }
+  }
+}

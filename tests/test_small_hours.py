@@ -2425,9 +2425,10 @@ check("the quick start installs the wheel of this version's release on GitHub, a
 
 
 # ---- the example configurations ------------------------------------------------------------------
-# examples/ holds whole configuration files for two agents. They stay valid JSON, point the agent at
-# the address Small Hours listens on by default, turn the agent's own compaction off, and give the
-# agent a timeout no shorter than Small Hours' own wait for the model server; the package carries them.
+# examples/ holds whole configuration files for Pi and OpenCode behind the proxy. They stay valid JSON,
+# point the agent at the address Small Hours listens on by default, turn the agent's own compaction off,
+# and give the agent a timeout no shorter than Small Hours' own wait for the model server; the package
+# carries them. The files for OpenClaw, for the plugin and for the proxy, have their checks further down.
 def example(*path):
     try:
         with io.open(os.path.join(PROXY_DIR, "examples", *path), encoding="utf-8") as f:
@@ -2467,6 +2468,165 @@ if os.path.exists(os.path.join(PROXY_DIR, "MANIFEST.in")):
     with io.open(os.path.join(PROXY_DIR, "MANIFEST.in"), encoding="utf-8") as f:
         manifest = f.read()
 check("... and the package carries them", re.search(r"^recursive-include examples .*\*\.json", manifest, re.M) is not None, manifest)
+
+
+# ---- the plugin for OpenClaw, and the pages that tell the ways apart ------------------------------
+# openclaw-plugin/ holds the same method as a plugin for OpenClaw. It is the folder a user hands to
+# OpenClaw, so it is whole by itself (its own page, a copy of the licence), and it carries this
+# version's number in each of the three places OpenClaw reads one. Its own checks are in
+# test_openclaw_plugin.mjs, beside this file; they need Node and are run from here where Node is found.
+def text_of_file(*path):
+    try:
+        with io.open(os.path.join(PROXY_DIR, *path), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def json_of_file(*path):
+    try:
+        return json.loads(text_of_file(*path))
+    except ValueError:
+        return None
+
+
+plugin_manifest, plugin_package = json_of_file("openclaw-plugin", "openclaw.plugin.json"), json_of_file("openclaw-plugin", "package.json")
+plugin_code = text_of_file("openclaw-plugin", "index.js")
+plugin_settings = sorted((at(plugin_manifest, "configSchema", "properties") or {}).keys())
+check("openclaw-plugin/: the manifest and the package file are JSON and name the plugin small-hours, a context engine, "
+      "loaded from index.js",
+      at(plugin_manifest, "id") == "small-hours" and at(plugin_manifest, "kind") == "context-engine"
+      and at(plugin_package, "openclaw", "extensions") == ["./index.js"] and at(plugin_package, "type") == "module"
+      and at(plugin_package, "license") == "MIT" and not at(plugin_package, "dependencies"),
+      (plugin_manifest, plugin_package))
+check("openclaw-plugin/: the manifest, the package file and index.js each carry this version",
+      at(plugin_manifest, "version") == mp.__version__ and at(plugin_package, "version") == mp.__version__
+      and ('const VERSION = "%s";' % mp.__version__) in plugin_code,
+      (at(plugin_manifest, "version"), at(plugin_package, "version"), re.findall(r"^const VERSION = .*$", plugin_code, re.M)))
+check("openclaw-plugin/: the package is not for a registry until that is decided (\"private\": true)",
+      at(plugin_package, "private") is True, at(plugin_package, "private"))
+with io.open(os.path.join(PROXY_DIR, "LICENSE"), "rb") as f:
+    licence = f.read()
+try:
+    with io.open(os.path.join(PROXY_DIR, "openclaw-plugin", "LICENSE"), "rb") as f:
+        plugin_licence = f.read()
+except OSError:
+    plugin_licence = b""
+plugin_page = text_of_file("openclaw-plugin", "README.md")
+check("openclaw-plugin/ is whole by itself: its own page, which names every setting of the manifest, and the licence, "
+      "byte for byte the repository's",
+      plugin_licence == licence and bool(plugin_page) and len(plugin_settings) == 4
+      and all("`%s`" % name in plugin_page for name in plugin_settings),
+      (plugin_licence == licence, len(plugin_page), [name for name in plugin_settings if "`%s`" % name not in plugin_page]))
+wrong = []
+plugin_links = re.findall(r"\]\(([^)\s]+)\)", plugin_page)
+for link in plugin_links:
+    if not link.startswith("https://"):
+        wrong.append(link)
+    elif link.startswith(("https://github.com/moss-n/small-hours/blob/", "https://raw.githubusercontent.com/moss-n/small-hours/")):
+        rest = next((link[len(t):] for t in tagged if link.startswith(t)), None)
+        if rest is None or not os.path.exists(os.path.join(PROXY_DIR, rest.split("#")[0])):
+            wrong.append(link)
+    elif link.startswith("https://github.com/moss-n/small-hours/releases/"):
+        if link != "https://github.com/moss-n/small-hours/releases/tag/v%s" % mp.__version__:
+            wrong.append(link)
+check("openclaw-plugin/README.md: every link is a full address, and one to a file of this repository names this version's "
+      "tag (and a file that exists), so that the links hold where the folder is handed on by itself",
+      bool(plugin_links) and not wrong, wrong[:5])
+
+# The examples for OpenClaw, one folder for each way. With the plugin, OpenClaw talks to the model
+# server itself and is told the window that server has; behind the proxy, it talks to Small Hours and is
+# told a window its own count never reaches, with its own compaction off.
+oc_plugin, oc_smaller, oc_proxy = (example("openclaw-plugin", "openclaw.json"), example("openclaw-plugin", "smaller-prompt.json"),
+                                   example("openclaw-proxy", "openclaw.json"))
+
+
+def openclaw_model(config):
+    """(the provider, the model's entry) that an OpenClaw configuration names as its agents' model."""
+    name, _, model = (at(config, "agents", "defaults", "model", "primary") or "").partition("/")
+    provider = at(config, "models", "providers", name)
+    entry = next((m for m in (provider or {}).get("models", []) if isinstance(m, dict) and m.get("id") == model), None)
+    return provider, entry
+
+
+provider, entry = openclaw_model(oc_plugin)
+check("examples/: OpenClaw with the plugin: JSON; a model of a provider that is the model server itself, with a window a "
+      "model server can have; the plugin enabled, in the context-engine slot, with settings its manifest knows; and more "
+      "time for a compaction than OpenClaw's 180 seconds",
+      isinstance(provider, dict) and isinstance(entry, dict) and provider.get("api") == "openai-completions"
+      and provider.get("baseUrl") not in (None, SMALL_HOURS_AT) and 1024 <= (entry.get("contextWindow") or 0) <= 2 ** 21
+      and at(oc_plugin, "plugins", "slots", "contextEngine") == "small-hours"
+      and at(oc_plugin, "plugins", "entries", "small-hours", "enabled") is True
+      and set(at(oc_plugin, "plugins", "entries", "small-hours", "config") or {}) <= set(plugin_settings)
+      and (at(oc_plugin, "agents", "defaults", "compaction", "timeoutSeconds") or 0) > 180
+      and at(oc_plugin, "agents", "defaults", "compaction", "enabled") is None,
+      oc_plugin)
+check("examples/: the smaller prompt for OpenClaw is JSON, and touches neither the model nor the plugin's own settings",
+      isinstance(oc_smaller, dict) and "models" not in oc_smaller and "small-hours" not in (at(oc_smaller, "plugins", "entries") or {})
+      and at(oc_smaller, "plugins", "slots") is None and at(oc_smaller, "agents", "defaults", "model") is None
+      and isinstance(at(oc_smaller, "tools", "allow"), list),
+      oc_smaller)
+provider, entry = openclaw_model(oc_proxy)
+check("examples/: OpenClaw behind the proxy: JSON; points OpenClaw at Small Hours' default address; tells it a window its "
+      "own count never reaches; turns its compaction off; waits as long as Small Hours waits for the model server; and "
+      "holds no plugin",
+      isinstance(provider, dict) and isinstance(entry, dict) and provider.get("api") == "openai-completions"
+      and provider.get("baseUrl") == SMALL_HOURS_AT and (entry.get("contextWindow") or 0) >= 10 ** 9
+      and at(oc_proxy, "agents", "defaults", "compaction", "enabled") is False
+      and (provider.get("timeoutSeconds") or 0) * 1000 >= WAIT_MS and "plugins" not in oc_proxy,
+      oc_proxy)
+
+# The pages: the setup page and the examples' page name every example file, the front page and the
+# guide lead to the setup page, and the package carries it with the plugin and its checks.
+setup_page, examples_page, readme_page = text_of_file("SETUP.md"), text_of_file("examples", "README.md"), text_of_file("README.md")
+example_files = sorted(os.path.relpath(os.path.join(root, name), os.path.join(PROXY_DIR, "examples")).replace(os.sep, "/")
+                       for root, _dirs, names in os.walk(os.path.join(PROXY_DIR, "examples")) for name in names if name.endswith(".json"))
+unnamed = [(name, page) for name in example_files for page, text in (("SETUP.md", setup_page), ("examples/README.md", examples_page))
+           if name not in text]
+check("every example file is named on the setup page and on the examples' page",
+      len(example_files) == 6 and not unnamed, (example_files, unnamed))
+check("the setup page gives each way a section of its own, and the front page, the guide and the plugin's page lead to it",
+      all(re.search(r"^## .*%s" % word, setup_page, re.M) for word in ("plugin", "proxy in front of OpenClaw", "Pi", "OpenCode"))
+      and "/SETUP.md" in readme_page and "SETUP.md" in pages["USING-SMALL-HOURS.md"] and "/SETUP.md" in plugin_page,
+      re.findall(r"^## .*$", setup_page, re.M))
+# The pages a reader follows step by step name this version of Small Hours and no other: the tag they
+# clone, the wheel they install, a file they open at a tag, the version a command prints.
+versions_named = [(page, next(group for group in found if group))
+                  for page, text in (("SETUP.md", setup_page), ("examples/README.md", examples_page),
+                                     ("openclaw-plugin/README.md", plugin_page))
+                  for found in re.findall(r"/(?:blob|tree|tag|download)/v(\d+\.\d+\.\d+)|--branch\s+v(\d+\.\d+\.\d+)"
+                                          r"|small_hours-(\d+\.\d+\.\d+)|[Ss]mall[ -][Hh]ours (\d+\.\d+\.\d+)", text)]
+check("the setup page and the plugin's page say which tag to clone, and they and the examples' page name no version of "
+      "Small Hours but this one",
+      ("--branch v%s " % mp.__version__) in setup_page and ("--branch v%s " % mp.__version__) in plugin_page
+      and ("small_hours-%s-py3-none-any.whl" % mp.__version__) in setup_page
+      and all(version == mp.__version__ for _page, version in versions_named),
+      sorted(set(versions_named)))
+check("the package carries the setup page, the plugin's folder and the plugin's checks",
+      re.search(r"^include .*\bSETUP\.md\b", manifest, re.M) is not None
+      and re.search(r"^recursive-include openclaw-plugin .*\*\.js\b.*\*\.json\b", manifest, re.M) is not None
+      and re.search(r"^recursive-include openclaw-plugin .*\bLICENSE\b", manifest, re.M) is not None
+      and re.search(r"^recursive-include tests .*\*\.mjs\b", manifest, re.M) is not None, manifest)
+
+# The plugin's own checks, where Node is installed (they need version 20 or later). Without Node they
+# do not run, and a line says so: the checks above still hold the folder to this version.
+node = shutil.which("node")
+node_version = ""
+if node:
+    try:
+        node_version = subprocess.run([node, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30).stdout.decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        node_version = ""
+node_major = int(re.match(r"v(\d+)", node_version).group(1)) if re.match(r"v(\d+)", node_version) else 0
+if node_major >= 20:
+    done = subprocess.run([node, os.path.join(HERE, "test_openclaw_plugin.mjs")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    said = done.stdout.decode("utf-8", "replace")
+    last = ([line for line in said.splitlines() if line.strip()] or [""])[-1]
+    check("the plugin's own checks pass (tests/test_openclaw_plugin.mjs, with Node %s): %s" % (node_version, last),
+          done.returncode == 0 and bool(re.match(r"^all \d+ as expected$", last)), said[-1500:])
+else:
+    print("not run  the plugin's own checks (tests/test_openclaw_plugin.mjs): they need Node 20 or later, and %s"
+          % ("this machine has " + node_version if node_version else "none was found here"))
 
 print()
 print("all as expected" if not FAILED else "NOT as expected: %d check(s)" % len(FAILED))
