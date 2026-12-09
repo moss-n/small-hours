@@ -80,15 +80,17 @@ The commands below are those of the installed package. To run the files instead,
    window used to stop an agent, so an agent with shell access can run for hours without
    supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.5.0/USING-SMALL-HOURS.md), section 2.
 2. **Install Small Hours** where it will run, as set out in
-   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.5.0/USING-SMALL-HOURS.md), section 2:
+   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.5.0/USING-SMALL-HOURS.md), section 2.
+   The package is attached to its [release on GitHub](https://github.com/moss-n/small-hours/releases/tag/v0.5.0):
 
    ```sh
-   pipx install small-hours
+   pipx install https://github.com/moss-n/small-hours/releases/download/v0.5.0/small_hours-0.5.0-py3-none-any.whl
    ```
 
    This provides two commands: `small-hours`, the proxy, and `small-hours-try`, the self-test.
-   `uv tool install small-hours` does the same. Small Hours depends on nothing but Python, so the
-   two files `small_hours.py` and `small_hours_try.py` can also simply be copied and run.
+   `uv tool install` with the same address does the same. Small Hours is released on GitHub only,
+   not on PyPI. It depends on nothing but Python, so the two files `small_hours.py` and
+   `small_hours_try.py` can also simply be copied and run.
 3. **Run the self-test** against the model server:
 
    ```sh

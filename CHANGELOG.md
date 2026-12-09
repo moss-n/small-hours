@@ -17,6 +17,9 @@ before 1.0.0, a minor version may change a setting or a behaviour.
   model server receives is unchanged. The record has six new events (`told`, `told moved`,
   `told empty`, `told not removed`, `live`, `live not kept`) and new fields (`told_new` and
   `told_in` in `request`, `told_handed_over` and `told_left_out` in `clear`, `live` in `start`).
+- **Released on GitHub.** The wheel and the source package are attached to the release `v0.5.0` on
+  GitHub, and the README's quick start installs the wheel from there with pipx or uv. Small Hours is
+  not published on PyPI.
 - The texts the model reads are unchanged where no message is sent. Where one is sent, the model
   reads the message itself, a block of such messages at the end of the message that takes the
   history's place after a clear, and one sentence more in the request for the notes.
@@ -88,10 +91,9 @@ before 1.0.0, a minor version may change a setting or a behaviour.
 
 ## 0.3.0 (2026-12-08)
 
-- **Installable as a package.** `pipx install small-hours` (or `uv tool install small-hours`)
-  provides two commands: `small-hours`, the proxy, and `small-hours-try`, the self-test. Small
-  Hours still depends on nothing but Python 3.9 or later, and its files can still be copied and run
-  with Python.
+- **Installable as a package,** with pipx or uv, which provides two commands: `small-hours`, the
+  proxy, and `small-hours-try`, the self-test. Small Hours still depends on nothing but Python 3.9
+  or later, and its files can still be copied and run with Python.
 - **`try_server.py` is now `small_hours_try.py`,** so that an installed copy does not put a module
   with a general name into the environment. What the self-test does is unchanged.
 - The README's links are full addresses at this version's tag, so that they also work where the

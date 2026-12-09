@@ -4,9 +4,9 @@ This guide is for running a coding agent that uses the OpenAI Chat Completions A
 OpenAI-compatible model server (such as llama.cpp's `llama-server` or Ollama) whose model has a small
 context window. Small Hours needs Python 3.9 or later and nothing else: it uses the standard library
 only, on Linux, macOS or Windows (tested on Linux and Windows; see the README's platform support).
-Installed as a package (`pipx install small-hours`), the proxy is the command `small-hours` and the
-self-test the command `small-hours-try`; the files run the same way with `python3 small_hours.py` and
-`python3 small_hours_try.py`.
+Installed as a package (from its release on GitHub, with the line in the README's quick start), the
+proxy is the command `small-hours` and the self-test the command `small-hours-try`; the files run the
+same way with `python3 small_hours.py` and `python3 small_hours_try.py`.
 
 ## What it is
 

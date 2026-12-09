@@ -26,10 +26,12 @@ OpenAI-compatible model server. README.md says what it does, USING-SMALL-HOURS.m
   Every change keeps it passing. A new behaviour gets a check, and the check is shown to fail
   against a copy where that behaviour is broken.
 - **A release** raises `__version__` in `small_hours.py`, gives CHANGELOG.md a heading for it and
-  moves the README's links to the new tag (`v` and the version): the tests hold the three to each
-  other, and `pyproject.toml` reads the version from the file. Then a signed tag of that name, and
-  the package built from the tagged commit, on Linux or macOS: on Windows, setuptools writes the
-  package's metadata with CRLF line endings.
+  moves the README's links and its install line to the new tag (`v` and the version): the tests
+  hold them to each other, and `pyproject.toml` reads the version from the file. Then a signed tag
+  of that name; the package built from the tagged commit, on Linux or macOS (on Windows, setuptools
+  writes the package's metadata with CRLF line endings); and a release of the tag on GitHub with
+  the wheel and the source package attached, as the install line fetches the wheel from there.
+  Small Hours is released on GitHub only, not on PyPI: no page installs it by name.
 - **Version:** `__version__` in `small_hours.py` and the newest heading of CHANGELOG.md agree; a test
   holds them to it.
 

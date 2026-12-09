@@ -2317,9 +2317,27 @@ for link in links:
         rest = next((link[len(t):] for t in tagged if link.startswith(t)), None)
         if rest is None or not os.path.exists(os.path.join(PROXY_DIR, rest.split("#")[0])):
             wrong.append(link)
-check("every link of README.md is a full address, and one to a file of this repository names this version's tag and a file "
-      "that exists, so that the links hold where the README is shown on its own, as on a package index",
+    elif link.startswith("https://github.com/moss-n/small-hours/releases/"):
+        if link != "https://github.com/moss-n/small-hours/releases/tag/v%s" % mp.__version__:
+            wrong.append(link)
+check("every link of README.md is a full address, and one to a file of this repository or to its release names this "
+      "version's tag (and a file that exists), so that the links hold where the README is shown on its own",
       bool(links) and not wrong, wrong[:5])
+# The quick start installs the wheel attached to this version's release on GitHub. Small Hours is not on
+# PyPI, where a line that installs it by name would fetch whatever holds that name there.
+wheel = "https://github.com/moss-n/small-hours/releases/download/v%s/small_hours-%s-py3-none-any.whl" % (mp.__version__, mp.__version__)
+pages = {}
+for page in ("README.md", "USING-SMALL-HOURS.md", "CHANGELOG.md"):
+    with io.open(os.path.join(PROXY_DIR, page), encoding="utf-8") as f:
+        pages[page] = f.read()
+downloads = re.findall(r"https://github\.com/moss-n/small-hours/releases/download/[^\s)`]+",
+                       pages["README.md"] + pages["USING-SMALL-HOURS.md"])
+by_name = [(page, m.group(0)) for page, text in sorted(pages.items())
+           for m in re.finditer(r"\b(?:pipx|pip|pip3|uv tool|uv pip) install small-hours\b", text)]
+check("the quick start installs the wheel of this version's release on GitHub, and no page installs Small Hours by "
+      "its name, which on a package index would fetch whatever holds that name there",
+      ("pipx install " + wheel) in pages["README.md"] and bool(downloads) and all(d == wheel for d in downloads)
+      and not by_name, (downloads[:3], by_name[:3]))
 
 
 # ---- the example configurations ------------------------------------------------------------------
