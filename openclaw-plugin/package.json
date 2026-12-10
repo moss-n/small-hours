@@ -1,7 +1,7 @@
 {
   "name": "small-hours-openclaw",
-  "version": "0.6.0",
-  "description": "Small Hours as a context engine for OpenClaw: at a full window the model writes its notes, and goes on from what the user wrote and those notes.",
+  "version": "0.7.0",
+  "description": "Small Hours as a context engine for OpenClaw: at a full window the model writes its notes, and goes on from what the user wrote and those notes; a long output of a command is kept whole for the model to read.",
   "private": true,
   "type": "module",
   "license": "MIT",

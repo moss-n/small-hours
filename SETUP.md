@@ -113,7 +113,7 @@ runs as: OpenClaw keeps its configuration and its plugins under that user's `~/.
 **Do:**
 
 ```sh
-git clone --depth 1 --branch v0.6.0 https://github.com/moss-n/small-hours.git
+git clone --depth 1 --branch v0.7.0 https://github.com/moss-n/small-hours.git
 ```
 
 **Check:** `small-hours/openclaw-plugin` holds `index.js`, `openclaw.plugin.json`, `package.json`,
@@ -153,7 +153,7 @@ The first two are expected. Where a Gateway is running, the last line is
 **Check** `[stand-in]`:
 
 ```sh
-openclaw plugins list                              # a row: Small Hours, small-hours, enabled, 0.6.0
+openclaw plugins list                              # a row: Small Hours, small-hours, enabled, 0.7.0
 openclaw config get plugins.slots.contextEngine    # small-hours
 ```
 
@@ -216,6 +216,13 @@ openclaw config get plugins.entries.small-hours                         # "enabl
 OpenClaw refuses a setting of the plugin's that the plugin does not know, and a value outside its
 range (`must not have additional properties`, `must be >= 1`) `[stand-in]`.
 
+A long output of a command needs no setting: the plugin keeps the whole of a result of `exec` or
+`process` longer than 12,000 characters in a file, and hands the model its first and last lines and
+the `read` call for the rest, in the place of OpenClaw's own cut `[stand-in]`. OpenClaw lets a
+plugin do this only where the plugin is enabled on purpose; being named in the context-engine slot
+counts `[docs]`. To switch it off:
+`openclaw config set plugins.entries.small-hours.config.longOutputs.enabled false --strict-json`.
+
 **If skipped or wrong:**
 
 | Setting | What happens |
@@ -226,6 +233,7 @@ range (`must not have additional properties`, `must be >= 1`) `[stand-in]`.
 | `notesTokens` (the example sets 8192; the plugin's default is 4096) | A model that thinks before it answers spends these tokens on its thinking too. An answer cut off before its notes is asked for again, and after `notesAttempts` answers without notes the clear goes on without them: `CLEAR WITHOUT NOTES` in the record `[stand-in]` |
 | `agents.defaults.heartbeat.every` (the example sets `0m`) | OpenClaw starts a turn of its own every 30 minutes `[docs]`. On one local model server that turn and the job wait for each other |
 | `skills.workshop.autonomous.mode` (OpenClaw's default is `auto`; the example leaves it alone) | After ten of the model's steps in a session, and 30 seconds with no turn running, OpenClaw reviews the conversation in the background to learn skills from it: one more run of the model `[docs]`. The review is handed OpenClaw's whole record of the conversation, not what the model was last sent. Where that is more than the line for a clear, OpenClaw asks the plugin to compact the review's own session, which holds no message of the user's: nothing is cleared, and the review ends before any request to the model, with `skill experience review failed` in the Gateway's log and `NO CLEAR` in the plugin's record. The session that was reviewed goes on as before `[stand-in]`. `openclaw config set skills.workshop.autonomous.mode off` stops the reviews `[docs]` |
+| `longOutputs.maxChars` above OpenClaw's own cut (16,000 characters for windows under 100,000 tokens `[docs]`) | OpenClaw cuts what the plugin hands on: the output's last lines and the line that names the file are lost. Not run |
 | `tools.exec.timeoutSeconds` (the example sets 10800) | OpenClaw ends a command of the agent's after 1,800 seconds `[docs]`. The example gives a command three hours |
 | The provider's `timeoutSeconds` (the example sets 900) | OpenClaw gives up on a local model server that sends nothing for 300 seconds `[docs]`. A model that reads a full window before its first word can take longer |
 
@@ -331,7 +339,7 @@ For every way but the plugin. The proxy is one Python file that uses the standar
 **Do**, where the agent runs:
 
 ```sh
-pipx install https://github.com/moss-n/small-hours/releases/download/v0.6.0/small_hours-0.6.0-py3-none-any.whl
+pipx install https://github.com/moss-n/small-hours/releases/download/v0.7.0/small_hours-0.7.0-py3-none-any.whl
 ```
 
 `uv tool install` with the same address does the same. Small Hours is released on GitHub only: do
@@ -339,7 +347,7 @@ not install it by its name from a package index. Without either tool, copy `smal
 `small_hours_try.py` from the repository and run them with `python3`, which is all the package
 does.
 
-**Check:** `small-hours --version` prints `small-hours 0.6.0`.
+**Check:** `small-hours --version` prints `small-hours 0.7.0`.
 
 **Undo:** `pipx uninstall small-hours`.
 
@@ -605,6 +613,9 @@ on llama.cpp's `llama-server` with `--jinja`. This is one configuration, not a b
   messages, `/compact` typed into the chat, a turn of 48 commands with four clears that came by
   themselves, a message sent while that turn ran, a turn stopped from the page, a reload of the
   page, and OpenClaw's background review of that session (step 1.3's table).
+- **Long outputs (the plugin), with a stand-in for the model:** in OpenClaw 2026.10.10 through its
+  Gateway, with the plugin in the context-engine slot: an output longer than `maxChars` kept whole
+  in a file, and what reached the model in its place. Not yet with a real model.
 - **The proxy, with the model:** Pi 1.6.0 and OpenCode 2.3.2, on the same job of twelve steps: 78
   and 104 minutes, each to its end.
 - **The proxy in front of OpenClaw:** with a stand-in for the model only, in OpenClaw 2026.10.10,

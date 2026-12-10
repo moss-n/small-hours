@@ -17,7 +17,8 @@
 // OpenClaw it was tried with.
 //
 // The texts the model reads (the request for the notes, the message that stands for a cleared
-// conversation, the lines that mark what was cut) are part of the method, so each is held by a
+// conversation, the lines that mark what was cut, the line in the middle of a long output kept) are
+// part of the method, so each is held by a
 // fingerprint below: after a change made on purpose, run with --pins and replace PINS.
 //
 // Every file goes into one temporary folder, which is removed when every check passes and kept, with
@@ -47,6 +48,8 @@ const PINS = {
   handoff_with_notes: "c9e68b9bb1918dc56d1d5f73bc7711b5d13d4a3cccb4b5c21696023ce7b9f107",
   handoff_without_notes: "a4009bea9cafa95f1eae2c1f5643ec9417ea9ad3b562f83a1119381af72efeb4",
   handoff_without_notes_after_notes: "c287787d75f3d9ae04cd9364453e4685505a67367e46d76fe7c04ecbb08b709c",
+  long_output_by_chars: "14e81263a91b4a87bc5071a38ab12868e59e84ce4ff4ebcd1a9573ffed784852",
+  long_output_by_lines: "8c4f03661871e2fdd77c0301a82312b9af4f143cf396c04b048432077d76688b",
   notes_ask: "044ba64d52e226ea6a03b08b3f7f4b0bdd72387d44b665f26404319b6f43f54a",
   notes_ask_again: "deff16809104456e8243f83785580befa1a7f19f44b62e3dd431d7e8ea3bca25",
   notes_ask_one_left_out: "dab6433aecd482b76f49f06f3e27205fb596f04a1944a6f995de2e2fc6361cb9",
@@ -109,20 +112,22 @@ fs.writeFileSync(path.join(pretendSdk, "session-transcript-runtime.js"), PRETEND
 // Loads the plugin afresh (nothing kept in memory from an earlier load) and registers it as
 // OpenClaw does. AGENT names the agent's folder, in which the plugin keeps its state.
 let loads = 0;
-async function load({ config, env, agent = "agent" } = {}) {
+async function load({ config, env, agent = "agent", middleware = true } = {}) {
   if (env === undefined) delete process.env.SMALL_HOURS_ENGINE_RECORD;
   else process.env.SMALL_HOURS_ENGINE_RECORD = env;
   loads += 1;
   const module = await import(pathToFileURL(path.join(COPY, "index.js")).href + "?load=" + loads);
   const registered = [];
+  const middlewares = []; // OpenClaw's tool-result middleware; MIDDLEWARE false stands for an OpenClaw without it
   module.default({
     pluginConfig: config,
     registrationMode: "full",
     registerContextEngine: (id, factory) => registered.push({ id, factory }),
+    ...(middleware ? { registerAgentToolResultMiddleware: (handler, options) => middlewares.push({ handler, options }) } : {}),
   });
   const agentDir = path.join(ROOT, agent);
   const engine = registered.length ? registered[0].factory({ agentDir }) : null;
-  return { registered, engine, agentDir, folder: path.join(agentDir, "small-hours") };
+  return { registered, middlewares, engine, agentDir, folder: path.join(agentDir, "small-hours") };
 }
 
 function linesOf(file) {
@@ -210,9 +215,9 @@ const importLines = source.split("\n").filter((line) => /^\s*import\b(?!\s*\()/.
 const lateImports = [...source.matchAll(/\bimport\("([^"]+)"\)/g)].map((m) => m[1]);
 const lateImportCalls = (source.match(/\bimport\s*\(/g) || []).length;
 check(
-  "the plugin is plain JavaScript with no dependency: it imports Node's crypto, fs and path and nothing else, from OpenClaw " +
+  "the plugin is plain JavaScript with no dependency: it imports Node's crypto, fs, os and path and nothing else, from OpenClaw " +
     "the one call that reads a session, and it holds no call that opens a connection, starts a program or runs a text as code",
-  same([...imports].sort(), ["node:crypto", "node:fs", "node:path"]) &&
+  same([...imports].sort(), ["node:crypto", "node:fs", "node:os", "node:path"]) &&
     importLines.length === imports.length &&
     same(lateImports, ["openclaw/plugin-sdk/session-transcript-runtime"]) &&
     lateImportCalls === lateImports.length &&
@@ -863,9 +868,9 @@ world.sessions.set("setting", [user(TASK), said("Working.", "v2")]);
 await fromSetting.engine.compact(overTheLine("setting", model(notesAnswer(NOTES, NEXT)).llm));
 check(
   "the record goes to the file SMALL_HOURS_ENGINE_RECORD names, or to the file the setting record names, which wins; such a " +
-    "file also gets a line when the plugin is registered",
-  same(linesOf(byEnv).map((e) => e.event), ["registered", "notes asked", "clear"]) &&
-    same(linesOf(bySetting).map((e) => e.event), ["registered", "notes asked", "clear"]) &&
+    "file also gets two lines when the plugin is registered: one for the engine, one for the keeping of long outputs",
+  same(linesOf(byEnv).map((e) => e.event), ["registered", "long outputs", "notes asked", "clear"]) &&
+    same(linesOf(bySetting).map((e) => e.event), ["registered", "long outputs", "notes asked", "clear"]) &&
     linesOf(bySetting)[0].mode === "full" &&
     recordOf(fromEnv).length === 0 &&
     recordOf(fromSetting).length === 0,
@@ -896,6 +901,200 @@ if (process.platform === "win32") {
       kept[path.relative(ROOT, path.join(first.folder, "record.jsonl"))] === "600" &&
       Object.entries(kept).every(([name, mode]) => mode === (/\.jsonl?$/.test(name) ? "600" : "700")),
     kept,
+  );
+}
+
+// ---- long outputs ----------------------------------------------------------------------------------
+// OpenClaw hands a tool-result middleware a result of exec or process after the command has run and
+// before its own cut. A long one is kept whole in a file; the model is handed its first lines, a line
+// that says what was left out, where the whole is and how to read the next piece, and its last lines.
+const outputsDir = path.join(ROOT, "outputs");
+const outputsRecord = path.join(ROOT, "outputs-record.jsonl");
+const withOutputs = await load({ config: { record: outputsRecord, longOutputs: { dir: outputsDir } }, agent: "agent-outputs" });
+const middleware = withOutputs.middlewares[0] || { handler: async () => undefined };
+check(
+  "it registers one tool-result middleware beside its context engine, for OpenClaw's own runtime and for exec and process " +
+    "alone, and the manifest declares it as OpenClaw asks (contracts.agentToolResultMiddleware)",
+  withOutputs.middlewares.length === 1 &&
+    withOutputs.registered.length === 1 &&
+    same(middleware.options && middleware.options.runtimes, ["openclaw"]) &&
+    same(middleware.options && middleware.options.matcher, ["exec", "process"]) &&
+    same(manifest.contracts, { agentToolResultMiddleware: ["openclaw"] }),
+  { middlewares: withOutputs.middlewares.map((m) => m.options), contracts: manifest.contracts },
+);
+const outputLines = Array.from({ length: 600 }, (_, i) => "line " + String(i + 1).padStart(4, "0") + " " + "x".repeat(50));
+const longOutput = outputLines.join("\n") + "\n";
+const toolEvent = (text, more = {}) => ({
+  toolName: "exec",
+  toolCallId: "call_7",
+  args: { command: "make test" },
+  result: { content: [{ type: "text", text }], details: { status: "completed", exitCode: 1, durationMs: 1200 } },
+  ...more,
+});
+const toolCtx = { runtime: "openclaw", sessionId: "s-outputs" };
+const handedBack = await middleware.handler(toolEvent(longOutput), toolCtx);
+const backResult = (handedBack && handedBack.result) || { content: [{}], details: {} };
+const shownText = backResult.content[0].text || "";
+const spill = backResult.details.spill || {};
+const keptFile = spill.path || "";
+const noteFound = shownText.match(
+  /lines 1 to (\d+) and (\d+) to 600 are shown here, and lines (\d+) to (\d+) \((\d+) characters\) are only in that file\. The next piece: read (.+) with offset (\d+) and limit (\d+)\./,
+);
+const headShown = noteFound ? Number(noteFound[1]) : 0;
+const tailFrom = noteFound ? Number(noteFound[2]) : 0;
+check(
+  "a long output of exec is kept whole in a file of its own, in the folder set, and the result names the file the way " +
+    "OpenClaw names a spilled result (details.spill, and the footer \"Full output: <path>\")",
+  Boolean(keptFile) &&
+    path.dirname(keptFile) === outputsDir &&
+    fs.existsSync(keptFile) &&
+    fs.readFileSync(keptFile, "utf8") === longOutput &&
+    spill.chars === longOutput.length &&
+    spill.truncated === false &&
+    shownText.includes("Full output: " + keptFile),
+  { spill, shown: shownText.slice(0, 300) },
+);
+check(
+  "the model is handed at most maxChars characters: the output's first lines and its last lines word for word, and between " +
+    "them a line that says which lines are only in the file, and the read call for the next of them",
+  shownText.length <= 12000 &&
+    noteFound !== null &&
+    tailFrom - 1 > headShown &&
+    shownText.startsWith(outputLines.slice(0, headShown).join("\n") + "\n\n[") &&
+    shownText.endsWith("]\n\n" + outputLines.slice(tailFrom - 1).join("\n")) &&
+    Number(noteFound[3]) === headShown + 1 &&
+    Number(noteFound[4]) === tailFrom - 1 &&
+    noteFound[6] === keptFile &&
+    Number(noteFound[7]) === headShown + 1 &&
+    Number(noteFound[8]) >= 10,
+  { length: shownText.length, note: noteFound && noteFound.slice(1) },
+);
+texts.long_output_by_lines = shownText.split(keptFile).join("<file>");
+const withPicture = toolEvent(longOutput, { toolCallId: "call_9" });
+withPicture.result.content.push({ type: "image", data: "AAAA", mimeType: "image/png" });
+const pictureBack = await middleware.handler(withPicture, toolCtx);
+const pictureResult = (pictureBack && pictureBack.result) || { content: [], details: {} };
+check(
+  "the rest of the result goes on as it came: its exit code and other details, and a part that is not text, after the text",
+  pictureResult.content.length === 2 &&
+    same(pictureResult.content[1], { type: "image", data: "AAAA", mimeType: "image/png" }) &&
+    pictureResult.details.exitCode === 1 &&
+    pictureResult.details.durationMs === 1200 &&
+    pictureResult.details.status === "completed",
+  pictureResult,
+);
+const stillRunning = toolEvent(longOutput);
+stillRunning.result.details.status = "running";
+const leftAlone = [
+  await middleware.handler(toolEvent("y".repeat(12000)), toolCtx),
+  await middleware.handler(stillRunning, toolCtx),
+  await middleware.handler(toolEvent(longOutput, { toolName: "process", args: { action: "log", sessionId: "p1" } }), toolCtx),
+  await middleware.handler({ toolName: "exec", toolCallId: "c", result: { content: [{ type: "image", data: "AAAA" }] } }, toolCtx),
+];
+check(
+  "left alone: an output of maxChars characters or fewer, a command that is still running, process log (which reads a " +
+    "whole output in pieces already), and a result with no text",
+  leftAlone.every((answer) => answer === undefined),
+  leftAlone,
+);
+const oneLine = "z".repeat(30000);
+const byChars = await middleware.handler(toolEvent(oneLine, { toolCallId: "call 8/x" }), toolCtx);
+const byCharsText = (byChars && byChars.result.content[0].text) || "";
+const byCharsFile = (byChars && byChars.result.details.spill.path) || "";
+const charsFound = byCharsText.match(
+  /This output is 30000 characters long in 1 line; only its first (\d+) and its last (\d+) characters are shown here, and the (\d+) characters between them are only in that file\. The next piece: exec tail -c \+(\d+) '(.+)' \| head -c (\d+) /,
+);
+check(
+  "an output of one long line is cut by characters: its first and its last characters, and the command that shows the next " +
+    "piece; the file's name keeps no character of the call's id that a shell would read",
+  charsFound !== null &&
+    Number(charsFound[1]) + Number(charsFound[2]) + Number(charsFound[3]) === 30000 &&
+    Number(charsFound[4]) === Number(charsFound[1]) + 1 &&
+    charsFound[5] === byCharsFile &&
+    fs.readFileSync(byCharsFile, "utf8") === oneLine &&
+    byCharsText.length <= 12000 &&
+    /^out-[0-9a-z]+-call_8_x\.txt$/.test(path.basename(byCharsFile)),
+  { note: charsFound && charsFound.slice(1), name: path.basename(byCharsFile) },
+);
+texts.long_output_by_chars = byCharsText.split(byCharsFile).join("<file>");
+const outputsLines = linesOf(outputsRecord);
+const keptLine = outputsLines.find((line) => line.event === "output kept") || {};
+check(
+  "each output kept gets a line in the record that is named: the session, the tool, the file, how long the output was and " +
+    "how much of it the model was shown, and no text of the output",
+  keptLine.tool === "exec" &&
+    keptLine.session === "s-outputs" &&
+    keptLine.file === keptFile &&
+    keptLine.chars === longOutput.length &&
+    keptLine.lines === 600 &&
+    keptLine.shown_chars === shownText.length &&
+    same(keptLine.shown_lines, [headShown, 600 - tailFrom + 1]) &&
+    keptLine.version === manifest.version &&
+    !JSON.stringify(outputsLines).includes("xxxxxxxxxx") &&
+    !JSON.stringify(outputsLines).includes("zzzzzzzzzz") &&
+    outputsLines.some((line) => line.event === "long outputs" && line.maxChars === 12000 && line.dir === outputsDir),
+  outputsLines,
+);
+const notAFolder = path.join(ROOT, "not-a-folder");
+fs.writeFileSync(notAFolder, "a file where the folder would be");
+const blocked = await load({ config: { record: outputsRecord, longOutputs: { dir: notAFolder } }, agent: "agent-blocked" });
+const blockedBack = await blocked.middlewares[0].handler(toolEvent(longOutput), toolCtx);
+check(
+  "where the file cannot be written, the result goes on as it came (OpenClaw's own cut then applies), and the record says " +
+    "OUTPUT NOT KEPT",
+  blockedBack === undefined &&
+    linesOf(outputsRecord).some((line) => line.event === "OUTPUT NOT KEPT" && line.chars === longOutput.length && line.why),
+  linesOf(outputsRecord).filter((line) => line.event === "OUTPUT NOT KEPT"),
+);
+const switchedOff = await load({ config: { record: outputsRecord, longOutputs: { enabled: false } }, agent: "agent-off" });
+const olderOpenClaw = await load({ config: { record: outputsRecord }, agent: "agent-older", middleware: false });
+check(
+  "longOutputs.enabled false registers no middleware, and an OpenClaw without tool-result middleware still gets the " +
+    "context engine; the record says which of the two it was",
+  switchedOff.middlewares.length === 0 &&
+    switchedOff.registered.length === 1 &&
+    olderOpenClaw.middlewares.length === 0 &&
+    olderOpenClaw.registered.length === 1 &&
+    linesOf(outputsRecord).some((line) => line.event === "long outputs off") &&
+    linesOf(outputsRecord).some((line) => line.event === "long outputs not kept" && line.why),
+  linesOf(outputsRecord).filter((line) => /^long outputs/.test(line.event)),
+);
+const outOfRange = await load({
+  config: { record: outputsRecord, longOutputs: { dir: outputsDir, maxChars: 100, tailChars: 999999, keep: 0 } },
+  agent: "agent-range",
+});
+const rangeLine = linesOf(outputsRecord).filter((line) => line.event === "long outputs").pop() || {};
+check(
+  "a value outside its range is not used (OpenClaw refuses it first): maxChars and keep fall back to their defaults, and " +
+    "tailChars is held to half of what is left beside the line in the middle",
+  outOfRange.middlewares.length === 1 && rangeLine.maxChars === 12000 && rangeLine.tailChars === 5550 && rangeLine.keep === 200,
+  rangeLine,
+);
+const ownFolder = path.join(ROOT, "outputs-own");
+const unnamed = await load({ config: { longOutputs: { dir: ownFolder, keep: 3 } }, agent: "agent-unnamed" });
+for (let i = 0; i < 5; i += 1) await unnamed.middlewares[0].handler(toolEvent(longOutput, { toolCallId: "k" + i }), toolCtx);
+const ownFiles = fs.existsSync(ownFolder) ? fs.readdirSync(ownFolder).filter((name) => name.endsWith(".txt")) : [];
+check(
+  "where no record is named, the lines go to record.jsonl in the outputs' folder; and no more files are kept than keep " +
+    "says, the newest of them",
+  ownFiles.length === 3 &&
+    same(ownFiles.map((name) => name.replace(/^out-[0-9a-z]+-/, "")).sort(), ["k2.txt", "k3.txt", "k4.txt"]) &&
+    linesOf(path.join(ownFolder, "record.jsonl")).filter((line) => line.event === "output kept").length === 5,
+  { ownFiles, record: fs.existsSync(path.join(ownFolder, "record.jsonl")) },
+);
+if (process.platform === "win32") {
+  console.log("not run  the rights of the outputs' files: Windows keeps none of this kind");
+} else {
+  const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8);
+  const modes = Object.fromEntries(
+    [outputsDir, keptFile, byCharsFile, ownFolder, path.join(ownFolder, "record.jsonl"), ...ownFiles.map((name) => path.join(ownFolder, name))].map(
+      (file) => [path.relative(ROOT, file), mode(file)],
+    ),
+  );
+  check(
+    "what it keeps of an output is its owner's alone: the folder with mode 700, the files and the record in it with mode 600",
+    Object.entries(modes).every(([name, m]) => m === (/\.(txt|jsonl)$/.test(name) ? "600" : "700")),
+    modes,
   );
 }
 

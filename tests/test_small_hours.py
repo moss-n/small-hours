@@ -2515,7 +2515,7 @@ except OSError:
 plugin_page = text_of_file("openclaw-plugin", "README.md")
 check("openclaw-plugin/ is whole by itself: its own page, which names every setting of the manifest, and the licence, "
       "byte for byte the repository's",
-      plugin_licence == licence and bool(plugin_page) and len(plugin_settings) == 4
+      plugin_licence == licence and bool(plugin_page) and len(plugin_settings) == 5
       and all("`%s`" % name in plugin_page for name in plugin_settings),
       (plugin_licence == licence, len(plugin_page), [name for name in plugin_settings if "`%s`" % name not in plugin_page]))
 wrong = []

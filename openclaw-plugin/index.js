@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 moss-n
 //
-// Small Hours for OpenClaw: Small Hours' method as a context engine, a plugin for OpenClaw.
+// Small Hours for OpenClaw: Small Hours' method as a context engine, a plugin for OpenClaw, and
+// the whole of every long output of a command kept for the model to read.
 // README.md beside this file says how to install it, what it does and how to see that it works.
 //
 // OpenClaw has one slot for the part that decides what the model is sent
@@ -37,6 +38,21 @@
 //                                    A model that reads a long conversation and writes its notes
 //                                    slowly needs more.
 //
+// Long outputs. OpenClaw cuts what a tool hands back to a share of the model's window (16,000
+// characters where the window is under 100,000 tokens) and keeps only the beginning: the end of a
+// long output, where errors and totals usually are, never reaches the model, and the part behind
+// the cut is kept nowhere the model can read it. So this plugin also runs in OpenClaw's tool-result
+// middleware, which is handed a result after the command has run and before that cut. A result of
+// exec or process longer than longOutputs.maxChars is written whole to a file of its own, and the
+// model is handed in its place the first lines, a line that says how much was left out, where the
+// whole is and the read call for the next piece, and the last lines. The path also goes into the
+// result's details (details.spill), and the text carries OpenClaw's own footer ("Full output:
+// <path>"). Left alone: a shorter result, any other tool, a command that is still running, and
+// process log (it reads a whole output in pieces already). The command, its exit code and the
+// rest of the result are not changed; where the file cannot be written, the result goes on as it
+// came and OpenClaw's own cut applies. OpenClaw lets a plugin register such middleware only where
+// the plugin is enabled on purpose; being named in the context-engine slot counts.
+//
 // Settings (plugins.entries.small-hours.config), all optional:
 //   notesAttempts   how often the model is asked for its notes before a clear goes on without (3)
 //   notesTokens     the most tokens of an answer with the notes (4096)
@@ -48,16 +64,30 @@
 //                   It holds what the user wrote and the model's notes, so the plugin makes it,
 //                   like its state files, readable by its owner alone (mode 0600, in a folder of
 //                   mode 0700, where the system has such rights).
+//   longOutputs     long results of exec and process, an object of these (each optional):
+//                     enabled    false switches the keeping of long outputs off (true)
+//                     maxChars   a result longer than this is kept in a file, and the model gets at
+//                                most this many characters of it (12000; 2000 to 1000000)
+//                     tailChars  how many of those go to the output's last lines (3000; at most
+//                                half of what is left beside the line in the middle)
+//                     dir        the folder of the files (small-hours-outputs in the system's
+//                                folder for temporary files)
+//                     keep       how many such files are kept; the oldest are removed first (200)
+//                   An output kept gets a line in the record that `record` or the environment
+//                   variable names, or, where neither names one, in record.jsonl in that folder:
+//                   numbers and the file's name, no text of the output. The files hold what the
+//                   commands printed, so they too are made with mode 0600, in a folder of mode 0700.
 //
 // Plain JavaScript: no dependency, no build step.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const ID = "small-hours";
 const NAME = "Small Hours";
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const STATE_FORMAT = 1;
 
 const NOTES_ATTEMPTS = 3;
@@ -768,10 +798,172 @@ function engine(folder) {
   };
 }
 
+// --- long outputs, in OpenClaw's tool-result middleware ------------------------------------------
+
+const OUTPUT_TOOLS = ["exec", "process"];
+const OUTPUT_MAX_CHARS = 12000;
+const OUTPUT_TAIL_CHARS = 3000;
+const OUTPUT_KEEP = 200;
+const OUTPUT_NOTE_ROOM = 900;     // what the line in the middle may take of maxChars
+
+function outputSettings(raw) {
+  const c = raw && typeof raw === "object" ? raw : {};
+  const int = (v, d, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
+  const maxChars = int(c.maxChars, OUTPUT_MAX_CHARS, 2000, 1000000);
+  const tailChars = Math.min(int(c.tailChars, OUTPUT_TAIL_CHARS, 0, 1000000), Math.floor((maxChars - OUTPUT_NOTE_ROOM) / 2));
+  const dir = typeof c.dir === "string" && c.dir.trim() ? c.dir.trim() : path.join(os.tmpdir(), "small-hours-outputs");
+  return { enabled: c.enabled !== false, maxChars, tailChars, dir, keep: int(c.keep, OUTPUT_KEEP, 1, 100000) };
+}
+
+function outputName(value) {
+  return String(value || "call").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 40) || "call";
+}
+
+function keepOutputFile(text, toolCallId, cfg) {
+  fs.mkdirSync(cfg.dir, { recursive: true, mode: 0o700 });
+  const base = "out-" + Date.now().toString(36) + "-" + outputName(toolCallId);
+  let file = path.join(cfg.dir, base + ".txt");
+  for (let n = 2; fs.existsSync(file); n += 1) file = path.join(cfg.dir, base + "-" + n + ".txt");
+  fs.writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+  pruneOutputs(cfg, file);
+  return file;
+}
+
+function pruneOutputs(cfg, keepFile) {
+  try {
+    const files = fs
+      .readdirSync(cfg.dir)
+      .filter((name) => /^out-[A-Za-z0-9_-]+\.txt$/.test(name))
+      .map((name) => {
+        const full = path.join(cfg.dir, name);
+        return { full, name, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => a.mtime - b.mtime || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (let i = 0; i < files.length - cfg.keep; i += 1) {
+      if (files[i].full !== keepFile) fs.unlinkSync(files[i].full);
+    }
+  } catch {
+    // the folder is only tidied when it can be
+  }
+}
+
+// The text in the model's place: the first lines, the line in the middle, the last lines.
+function outputInPlace(text, file, cfg) {
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  const n = lines.length;
+  const headRoom = cfg.maxChars - cfg.tailChars - OUTPUT_NOTE_ROOM;
+  let a = 0;
+  let used = 0;
+  while (a < n && used + lines[a].length + 1 <= headRoom) {
+    used += lines[a].length + 1;
+    a += 1;
+  }
+  let b = n;
+  let tailUsed = 0;
+  while (b > a && tailUsed + lines[b - 1].length + 1 <= cfg.tailChars) {
+    tailUsed += lines[b - 1].length + 1;
+    b -= 1;
+  }
+  const footer = "Full output: " + file;
+  if (a === 0 || b <= a) {
+    // one line, or a few, longer than the room: cut by characters
+    const head = text.slice(0, headRoom);
+    const tail = cfg.tailChars > 0 ? text.slice(-cfg.tailChars) : "";
+    const from = head.length + 1;
+    const left = text.length - head.length - tail.length;
+    const piece = Math.max(1000, Math.floor(cfg.maxChars * 0.8));
+    const middle =
+      "[" + footer + "\nThis output is " + text.length + " characters long in " + n + (n === 1 ? " line" : " lines") +
+      "; only its first " + head.length + " and its last " + tail.length + " characters are shown here, and the " + left +
+      " characters between them are only in that file. The next piece: exec tail -c +" + from + " '" + file + "' | head -c " +
+      piece + " (" + NAME + " kept it; OpenClaw's own cut was not used)]";
+    return { text: head + "\n\n" + middle + "\n\n" + tail, lines: n, shownLines: null, leftChars: left };
+  }
+  const hidden = lines.slice(a, b);
+  const hiddenChars = hidden.reduce((sum, line) => sum + line.length + 1, 0);
+  const average = Math.max(1, hiddenChars / hidden.length);
+  const limit = Math.max(10, Math.min(2000, hidden.length, Math.floor((cfg.maxChars * 0.8) / average)));
+  const middle =
+    "[" + footer + "\nThis output has " + n + " lines (" + text.length + " characters); lines 1 to " + a +
+    (b < n ? " and " + (b + 1) + " to " + n : "") + " are shown here, and lines " + (a + 1) + " to " + b + " (" + hiddenChars +
+    " characters) are only in that file. The next piece: read " + file + " with offset " + (a + 1) + " and limit " + limit +
+    ". (" + NAME + " kept it; OpenClaw's own cut was not used.)]";
+  const head = lines.slice(0, a).join("\n");
+  const tail = lines.slice(b).join("\n");
+  return { text: head + "\n\n" + middle + (tail ? "\n\n" + tail : ""), lines: n, shownLines: [a, n - b], leftChars: hiddenChars };
+}
+
+function keepOutput(event, ctx, cfg) {
+  const result = event && event.result;
+  if (!result || !Array.isArray(result.content)) return undefined;
+  const details = result.details && typeof result.details === "object" ? result.details : {};
+  if (details.status === "running") return undefined;
+  if (event.toolName === "process" && event.args && event.args.action === "log") return undefined;
+  const isText = (block) => block && block.type === "text" && typeof block.text === "string";
+  const textBlocks = result.content.filter(isText);
+  if (textBlocks.length === 0) return undefined;
+  const text = textBlocks.map((block) => block.text).join("\n");
+  if (text.length <= cfg.maxChars) return undefined;
+  let file;
+  try {
+    file = keepOutputFile(text, event.toolCallId, cfg);
+  } catch (error) {
+    record(cfg.dir, {
+      event: "OUTPUT NOT KEPT",
+      session: nameOf(ctx),
+      tool: event.toolName,
+      chars: text.length,
+      why: String((error && (error.code || error.name)) || "error"),
+    });
+    return undefined;
+  }
+  const shown = outputInPlace(text, file, cfg);
+  record(cfg.dir, {
+    event: "output kept",
+    session: nameOf(ctx),
+    tool: event.toolName,
+    toolCallId: String(event.toolCallId || ""),
+    file,
+    chars: text.length,
+    lines: shown.lines,
+    shown_chars: shown.text.length,
+    shown_lines: shown.shownLines,
+    left_chars: shown.leftChars,
+  });
+  return {
+    result: {
+      ...result,
+      content: [{ type: "text", text: shown.text }, ...result.content.filter((block) => !isText(block))],
+      details: { ...details, spill: { path: file, chars: text.length, truncated: details.truncated === true } },
+    },
+  };
+}
+
 export default function register(api) {
   settings = (api && api.pluginConfig) || {};
   if (settings.record) recordFile = String(settings.record);
   // what is kept of a session lies in the folder of the agent it belongs to
   api.registerContextEngine(ID, (ctx) => engine(ctx && ctx.agentDir ? path.join(ctx.agentDir, "small-hours") : ""));
   record("", { event: "registered", mode: api && api.registrationMode });
+  // the whole of a long output, for the model to read on (see "Long outputs" at the top)
+  const outputs = outputSettings(settings.longOutputs);
+  if (!outputs.enabled) {
+    record("", { event: "long outputs off" });
+  } else if (typeof api.registerAgentToolResultMiddleware !== "function") {
+    record("", { event: "long outputs not kept", why: "this OpenClaw offers no tool-result middleware" });
+  } else {
+    api.registerAgentToolResultMiddleware(
+      async (event, ctx) => {
+        try {
+          return keepOutput(event, ctx, outputs);
+        } catch (error) {
+          record(outputs.dir, { event: "ERROR", where: "long output", session: nameOf(ctx), error: String((error && error.stack) || error).slice(0, 1200) });
+          return undefined;
+        }
+      },
+      { runtimes: ["openclaw"], matcher: OUTPUT_TOOLS },
+    );
+    record("", { event: "long outputs", maxChars: outputs.maxChars, tailChars: outputs.tailChars, keep: outputs.keep, dir: outputs.dir });
+  }
 }

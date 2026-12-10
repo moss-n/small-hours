@@ -18,7 +18,9 @@ It comes in two forms, which do the same at their core:
   compaction would otherwise act. One JavaScript file with no dependency, installed with one
   command; it needs no Python and no proxy. Sessions, messages and the interface stay OpenClaw's
   own, and what you wrote, not the first message alone, goes back to the model word for word after
-  a clear.
+  a clear. It also keeps the whole of a long command output in a file, where OpenClaw would keep
+  only its beginning, and hands the model the output's first and last lines and the call that
+  reads the rest.
 - **A proxy for other agents.** It sits between a coding agent and an OpenAI-compatible model
   server. One Python file that uses only the standard library; the agent needs two configuration
   changes and is not aware of it. While a job runs, `small-hours watch` shows what the model writes
@@ -37,7 +39,7 @@ Both are under the MIT license.
 | **The proxy in front of OpenClaw** | OpenClaw's headless one-shot, `openclaw agent exec`, which uses no context engine and so not the plugin | The same, and tell OpenClaw a context window that its own count never reaches | With a stand-in for the model only |
 | **The proxy in front of another agent** | An agent that uses the Chat Completions API with an address of your choice, sends its whole history with every request, and whose own compaction can be turned off | The same as for Pi | With no third agent yet |
 
-[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.6.0/SETUP.md) takes each way step by
+[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.7.0/SETUP.md) takes each way step by
 step, each step with a check, what happens where it is skipped, and how to undo it. It is written
 so that a coding assistant can carry it out, and it says for every statement whether it was run
 with a model, run against a stand-in for one, or read in an agent's documentation.
@@ -52,7 +54,7 @@ The two forms differ in three things that matter when choosing:
 
 In both, that the notes are asked for, and that the task goes back verbatim, is the code's part.
 What the notes say is the model's.
-[The plugin's page](https://github.com/moss-n/small-hours/blob/v0.6.0/openclaw-plugin/README.md)
+[The plugin's page](https://github.com/moss-n/small-hours/blob/v0.7.0/openclaw-plugin/README.md)
 has the whole comparison. Use one form for one agent: the two together have not been tried.
 
 ## Quick start: the plugin for OpenClaw
@@ -63,7 +65,7 @@ OpenClaw can use. There is nothing to write and nothing to run besides OpenClaw 
 1. **Get the plugin's folder** on the machine where OpenClaw's Gateway runs:
 
    ```sh
-   git clone --depth 1 --branch v0.6.0 https://github.com/moss-n/small-hours.git
+   git clone --depth 1 --branch v0.7.0 https://github.com/moss-n/small-hours.git
    ```
 
 2. **Hand it to OpenClaw**, and confirm its two questions (a source outside its registry, and
@@ -75,7 +77,7 @@ OpenClaw can use. There is nothing to write and nothing to run besides OpenClaw 
 
 3. **Give OpenClaw two settings:** the context window the model server really has, and more time
    for a compaction than its 180 seconds.
-   [examples/openclaw-plugin/openclaw.json](https://github.com/moss-n/small-hours/blob/v0.6.0/examples/openclaw-plugin/openclaw.json)
+   [examples/openclaw-plugin/openclaw.json](https://github.com/moss-n/small-hours/blob/v0.7.0/examples/openclaw-plugin/openclaw.json)
    holds both. Change the model's name, the address and the window in a copy, and apply it:
 
    ```sh
@@ -87,7 +89,7 @@ OpenClaw can use. There is nothing to write and nothing to run besides OpenClaw 
    Every session that runs through the Gateway now goes on past a full window. For a long job,
    give the whole job in the session's first message, each step with a command that checks it.
 
-[The plugin's page](https://github.com/moss-n/small-hours/blob/v0.6.0/openclaw-plugin/README.md)
+[The plugin's page](https://github.com/moss-n/small-hours/blob/v0.7.0/openclaw-plugin/README.md)
 shows how to check that it works, what it does and does not do, and how to remove it. As with the
 proxy, run a job that nobody watches in an isolated environment (below).
 
@@ -97,7 +99,7 @@ The diagram and the table show the proxy. With the plugin, Small Hours runs insi
 no component of its own; the isolated environment, the model server and the task prompt are the
 same.
 
-![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server, appends every clear to its record and keeps each session's state beside it.](https://raw.githubusercontent.com/moss-n/small-hours/v0.6.0/architecture.svg)
+![Recommended deployment: an isolated environment, a container or a virtual machine with no network access, holds the coding agent, its workspace, Small Hours and the model server. The coding agent sends every request with its full history to Small Hours, which forwards only what fits under the token limit to the model server, appends every clear to its record and keeps each session's state beside it.](https://raw.githubusercontent.com/moss-n/small-hours/v0.7.0/architecture.svg)
 
 | Component | Role | Provided by |
 |---|---|---|
@@ -108,8 +110,8 @@ same.
 | **Task prompt** | The session's first message: the whole job as ordered steps, each with a command that checks it | The user, for each job |
 
 The components that are set up once can be set up by hand, or by a coding assistant following
-[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.6.0/SETUP.md);
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md) is
+[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.7.0/SETUP.md);
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md) is
 the proxy's full guide.
 
 The diagram shows the recommended deployment: the model server runs inside the isolated environment,
@@ -118,7 +120,7 @@ a host whose GPU the environment cannot use, the environment may reach that serv
 through a filter that admits chat completion requests only. Small Hours is such a filter where it is
 the environment's only route to the server: it forwards chat completions and a short list of
 read-only requests, and refuses the rest of the server's API.
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md), section 2, describes both deployments. Without an
 isolated environment, do not leave a job running unattended.
 
 ## Requirements
@@ -142,7 +144,7 @@ For the proxy:
 
 | Platform | Status |
 |---|---|
-| Linux | Tested on Ubuntu 24.04 with Python 3.12: every run listed under [Tested configuration](https://github.com/moss-n/small-hours/blob/v0.6.0/README.md#tested-configuration). The unit tests: on Debian 13 with Python 3.12 |
+| Linux | Tested on Ubuntu 24.04 with Python 3.12: every run listed under [Tested configuration](https://github.com/moss-n/small-hours/blob/v0.7.0/README.md#tested-configuration). The unit tests: on Debian 13 with Python 3.12 |
 | Windows | Tested on Windows 10 with Python 3.9 and 3.13: the unit tests |
 | macOS | Not tested. The code's platform-specific parts (the record's default location, the lock on the state folder, how the port is held) take the same path on macOS as on Linux |
 | Windows Subsystem for Linux 1 | Works, with two differences, as its network calls follow Windows rules: another program can listen on Small Hours' port beside it, and an agent that hangs up is not always noticed. WSL 2 runs a Linux kernel and has neither |
@@ -150,7 +152,7 @@ For the proxy:
 ## Quick start: the proxy
 
 For Pi, OpenCode, OpenClaw's headless one-shot and other agents.
-[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.6.0/SETUP.md) has a section for each.
+[SETUP.md](https://github.com/moss-n/small-hours/blob/v0.7.0/SETUP.md) has a section for each.
 
 The commands below are those of the installed package. To run the files instead, write
 `python3 small_hours.py` in place of `small-hours` and `python3 small_hours_try.py` in place of
@@ -163,13 +165,13 @@ The commands below are those of the installed package. To run the files instead,
    closing it off. Run the model server inside it where possible; otherwise let the environment
    reach the model server and nothing else. Small Hours removes the point at which a full context
    window used to stop an agent, so an agent with shell access can run for hours without
-   supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md), section 2.
+   supervision. See [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md), section 2.
 2. **Install Small Hours** where it will run, as set out in
-   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md), section 2.
-   The package is attached to its [release on GitHub](https://github.com/moss-n/small-hours/releases/tag/v0.6.0):
+   [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md), section 2.
+   The package is attached to its [release on GitHub](https://github.com/moss-n/small-hours/releases/tag/v0.7.0):
 
    ```sh
-   pipx install https://github.com/moss-n/small-hours/releases/download/v0.6.0/small_hours-0.6.0-py3-none-any.whl
+   pipx install https://github.com/moss-n/small-hours/releases/download/v0.7.0/small_hours-0.7.0-py3-none-any.whl
    ```
 
    This provides two commands: `small-hours`, the proxy, and `small-hours-try`, the self-test.
@@ -188,8 +190,8 @@ The commands below are those of the installed package. To run the files instead,
    the history, and the job completes. Nothing the model writes is executed.
 4. **Configure the coding agent:** set its model server endpoint to the address Small Hours listens
    on (by default `http://127.0.0.1:8098/v1`), and turn off its built-in compaction, which would
-   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md) gives the settings for Pi
-   and OpenCode, and [examples/](https://github.com/moss-n/small-hours/blob/v0.6.0/examples/README.md) has complete configuration
+   otherwise conflict with Small Hours. [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md) gives the settings for Pi
+   and OpenCode, and [examples/](https://github.com/moss-n/small-hours/blob/v0.7.0/examples/README.md) has complete configuration
    files for both, and for OpenClaw. OpenClaw differs in one setting: it has to be told a context
    window that its own count never reaches, not the real one.
 
@@ -212,7 +214,7 @@ The commands below are those of the installed package. To run the files instead,
    without one. Once the model has answered, Small
    Hours checks the limit against that model's window, and lowers a limit set at or above it. Each
    option can be set in the environment instead (`SMALL_HOURS_UPSTREAM`, `SMALL_HOURS_LIMIT`; see
-   [Configuration](https://github.com/moss-n/small-hours/blob/v0.6.0/README.md#configuration)).
+   [Configuration](https://github.com/moss-n/small-hours/blob/v0.7.0/README.md#configuration)).
 2. **Write the task prompt:** what the project is, the rules, the steps in order, and for each step a
    command that reports whether it is done. After every clear this message is what the model
    receives again, verbatim, so it is the part that decides the outcome.
@@ -231,7 +233,7 @@ The commands below are those of the installed package. To run the files instead,
    Small Hours started with `--log` or `--live`, give them the same folder with `--live`.
 5. **Review the result** when the agent stops, and run the checks. The record holds every clear with
    the notes the model wrote; Small Hours prints its path at startup (see
-   [Configuration](https://github.com/moss-n/small-hours/blob/v0.6.0/README.md#configuration)). The notes quote what the model read, so handle the record with
+   [Configuration](https://github.com/moss-n/small-hours/blob/v0.7.0/README.md#configuration)). The notes quote what the model read, so handle the record with
    the same care as the workspace.
 
 **llama.cpp and Ollama differ in one respect.** llama.cpp enforces the notes request: Small Hours
@@ -260,7 +262,7 @@ contains no notes, Small Hours asks again, up to `SMALL_HOURS_TRIES` times, and 
 
 This section describes the proxy. The plugin does the same inside OpenClaw, where OpenClaw's own
 count decides when a clear is due;
-[its page](https://github.com/moss-n/small-hours/blob/v0.6.0/openclaw-plugin/README.md) says what
+[its page](https://github.com/moss-n/small-hours/blob/v0.7.0/openclaw-plugin/README.md) says what
 it does, point by point.
 
 Small Hours sits between the coding agent and the model server, as the diagram shows.
@@ -317,7 +319,7 @@ Eight further functions:
   comment line of the event stream every 10 seconds (`SMALL_HOURS_KEEPALIVE`), which stream readers
   skip; for an agent whose read timeout counts bytes, that keeps the request alive. Set the agent's
   own timeout longer than the notes take as well:
-  [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md)
+  [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md)
   gives the settings for Pi and OpenCode.
 - **It makes room when a request does not fit.** One step can take the history past the context
   window (several large tool results at once). The estimate usually finds the limit before such a
@@ -375,7 +377,7 @@ measured.
   total (RTX 5080 and RTX 3060 Ti).
 - **Deployment:** Small Hours and the agent in a virtual machine (Ubuntu 24.04, Python 3.12) with no
   network access except to the model server, through a filter that admits chat completion requests
-  only: the alternative deployment of [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md), section 2.
+  only: the alternative deployment of [USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md), section 2.
 - **Agents:** Pi 1.6.0 and OpenCode 2.3.2, each with its built-in compaction off; a limit of 49,152
   tokens.
 - **Job:** unit tests for a 17,000-line application that had none, as twelve steps in one task
@@ -407,14 +409,14 @@ Small Hours behaves the same way on every run. Three things outside it decide th
   checks the first where the model server reports its window. With the plugin, the same thing is
   one setting of OpenClaw's: the context window it is told is the one the model server really has.
 
-[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.6.0/USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
+[USING-SMALL-HOURS.md](https://github.com/moss-n/small-hours/blob/v0.7.0/USING-SMALL-HOURS.md) covers each setting and its rationale, the Pi and
 OpenCode configuration, a task-prompt template to give to the assistant that writes the jobs, and
 how to read the record.
 
 ## Limitations
 
 These are the proxy's. The plugin's are on
-[its page](https://github.com/moss-n/small-hours/blob/v0.6.0/openclaw-plugin/README.md), under
+[its page](https://github.com/moss-n/small-hours/blob/v0.7.0/openclaw-plugin/README.md), under
 "What it does not do".
 
 - **One-shot jobs, not chat.** Only the session's first message and the messages sent with
@@ -428,7 +430,7 @@ These are the proxy's. The plugin's are on
   own folders (mode 0700 where the system has such rights), on the machine where Small Hours runs.
   The view holds what the tools return; handle it with the same care as the workspace.
 - **Not a sandbox.** Small Hours changes what the model receives, not what the agent can do.
-  Isolation is the job of the deployment (see [Architecture](https://github.com/moss-n/small-hours/blob/v0.6.0/README.md#architecture)).
+  Isolation is the job of the deployment (see [Architecture](https://github.com/moss-n/small-hours/blob/v0.7.0/README.md#architecture)).
 - **No authentication.** Small Hours listens on `127.0.0.1` by default. Any client that can reach
   its port can use the model server through it.
 - **Only chat completions are managed.** Requests in other API formats, such as OpenAI's Responses
@@ -552,4 +554,4 @@ line starts a new file.
 
 ## License
 
-MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.6.0/LICENSE).
+MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.7.0/LICENSE).

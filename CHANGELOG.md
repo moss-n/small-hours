@@ -3,6 +3,26 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
+## 0.7.0
+
+- **The plugin keeps a long output whole.** OpenClaw cuts what a tool hands back to a share of the
+  model's window (16,000 characters for windows under 100,000 tokens) and keeps only the
+  beginning, so the end of a long output, where errors and totals usually are, did not reach the
+  model, and the rest was kept nowhere the model could read it. The plugin now also runs in
+  OpenClaw's tool-result middleware, which is handed a result before that cut: a result of `exec`
+  or `process` longer than 12,000 characters is written whole to a file, and the model is handed
+  the output's first lines, a line that says which lines are only in the file and the `read` call
+  for the next of them, and the output's last lines (an output of one long line is cut by
+  characters, with the command that prints the next piece). The path is in the result's details
+  where OpenClaw names a spilled result. A shorter result, other tools, a command that is still
+  running and `process log` are left alone. It is on by default; the new setting `longOutputs`
+  takes `enabled`, `maxChars`, `tailChars`, `dir` and `keep`. The files and their record lines are
+  made readable by their owner alone, like the rest of what the plugin keeps. The manifest declares
+  the tool-result contract (`contracts.agentToolResultMiddleware`), which OpenClaw grants a plugin
+  named in its context-engine slot. The line in the middle of a kept output is a new text the model
+  reads.
+- The proxy is unchanged; its version moves with the plugin's.
+
 ## 0.6.0 (2026-12-09)
 
 - **A plugin for OpenClaw.** The folder `openclaw-plugin/` holds the method as a plugin for

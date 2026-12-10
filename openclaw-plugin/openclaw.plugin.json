@@ -1,8 +1,8 @@
 {
   "id": "small-hours",
   "name": "Small Hours",
-  "description": "At a full window the model writes its notes, and goes on from what the user wrote and those notes. OpenClaw's own record of the conversation is not changed.",
-  "version": "0.6.0",
+  "description": "At a full window the model writes its notes, and goes on from what the user wrote and those notes; a long output of a command is kept whole for the model to read. OpenClaw's own record of the conversation is not changed.",
+  "version": "0.7.0",
   "kind": "context-engine",
   "contextEngineIds": [
     "small-hours"
@@ -12,6 +12,11 @@
   ],
   "activation": {
     "onStartup": true
+  },
+  "contracts": {
+    "agentToolResultMiddleware": [
+      "openclaw"
+    ]
   },
   "configSchema": {
     "type": "object",
@@ -38,6 +43,39 @@
       "record": {
         "type": "string",
         "description": "The file every request for the notes and every clear is written to, one JSON object a line. Default: small-hours/record.jsonl in the agent's folder."
+      },
+      "longOutputs": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Long results of exec and process: kept whole in a file, the model given their first and last lines and the read call for the rest.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "false switches the keeping of long outputs off. Default: true."
+          },
+          "maxChars": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 1000000,
+            "description": "A result longer than this many characters is kept in a file, and the model gets this many characters of it at most. Default: 12000."
+          },
+          "tailChars": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "How many of those characters go to the output's last lines; at most half of what is left beside the line in the middle. Default: 3000."
+          },
+          "dir": {
+            "type": "string",
+            "description": "The folder the files go into. Default: small-hours-outputs in the system's folder for temporary files."
+          },
+          "keep": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "How many such files are kept; the oldest are removed first. Default: 200."
+          }
+        }
       }
     }
   }

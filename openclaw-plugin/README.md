@@ -12,7 +12,11 @@ wrote, word for word, the model's notes, and the next action. What the user wrot
 summarized, and no second model takes part: the notes are the working model's own. OpenClaw's own
 record of the conversation is not changed, so its interface still shows all of it.
 
-This is the method of [Small Hours](https://github.com/moss-n/small-hours/blob/v0.6.0/README.md).
+It also keeps a long output of a command whole. OpenClaw keeps only the beginning of a long result;
+the plugin writes the whole output to a file, and hands the model its first and last lines and the
+call that reads the rest.
+
+This is the method of [Small Hours](https://github.com/moss-n/small-hours/blob/v0.7.0/README.md).
 Small Hours also comes as a proxy, for agents other than OpenClaw; the plugin needs neither the
 proxy nor Python. It is one JavaScript file with no dependency and no build step, under the MIT
 license.
@@ -28,7 +32,7 @@ license.
 
 ## Install
 
-This is the short form. [SETUP.md](https://github.com/moss-n/small-hours/blob/v0.6.0/SETUP.md) has
+This is the short form. [SETUP.md](https://github.com/moss-n/small-hours/blob/v0.7.0/SETUP.md) has
 every step with its check, what goes wrong when the step is skipped, and how to undo it, written so
 that a coding assistant can carry it out.
 
@@ -36,7 +40,7 @@ that a coding assistant can carry it out.
    repository:
 
    ```sh
-   git clone --depth 1 --branch v0.6.0 https://github.com/moss-n/small-hours.git
+   git clone --depth 1 --branch v0.7.0 https://github.com/moss-n/small-hours.git
    ```
 
 2. **Hand it to OpenClaw:**
@@ -65,9 +69,9 @@ that a coding assistant can carry it out.
      compaction after 180 seconds unless told otherwise, and the request for the notes with it. A
      local model that reads a full window and writes its notes can take longer.
 
-   [examples/openclaw-plugin/openclaw.json](https://github.com/moss-n/small-hours/blob/v0.6.0/examples/openclaw-plugin/openclaw.json)
+   [examples/openclaw-plugin/openclaw.json](https://github.com/moss-n/small-hours/blob/v0.7.0/examples/openclaw-plugin/openclaw.json)
    holds both, with a provider for llama.cpp's server and a few settings more for a job that runs
-   for hours ([what each line is for](https://github.com/moss-n/small-hours/blob/v0.6.0/examples/README.md)).
+   for hours ([what each line is for](https://github.com/moss-n/small-hours/blob/v0.7.0/examples/README.md)).
    Replace the model's name, the address and the window in a copy of it. The example calls its
    provider `local` and makes its model the default for your agents: give the provider another
    name where you have one called `local`, and take the `agents.defaults.model` lines out to keep
@@ -191,19 +195,36 @@ has to).
 - **OpenClaw's record of the conversation is never changed.** Only what the model is sent changes.
 - **The notes' quality is a hope.** That they are asked for is the code's part; what they say, and
   whether the next action is the right one, is the model's.
+- **A long output of a command is kept whole.** OpenClaw cuts what a tool hands back to a share of
+  the model's window (16,000 characters for windows under 100,000 tokens) and keeps only the
+  beginning. The plugin is handed every result of `exec` and `process` before that cut, in
+  OpenClaw's tool-result middleware. A result longer than `longOutputs.maxChars` (12,000
+  characters) is written whole to a file, and the model is handed in its place the output's first
+  lines; then a line that says which lines are only in the file, where the file is, and the `read`
+  call for the next of them; then the output's last lines, at most `maxChars` characters in all. An
+  output of one long line is cut by characters, and the line names the command that prints the next
+  piece. The path also goes into the result's details, where OpenClaw names a spilled result
+  (`details.spill`), and the text ends its first part with OpenClaw's own footer, `Full output:
+  PATH`. The exit code and the rest of the result are not changed. Left alone: a result of
+  `maxChars` characters or fewer, any other tool, a command that is still running, and `process
+  log`, which reads a whole output in pieces already. Where the file cannot be written, the result
+  goes on as it came, and OpenClaw's own cut applies. That the whole is kept and named is the
+  code's part; whether the model reads on is a hope.
 
 ## Settings
 
-All four are optional. They go under `plugins.entries.small-hours.config`, for example with
-`openclaw config set plugins.entries.small-hours.config.notesTokens 8192 --strict-json`. OpenClaw
-refuses a setting the plugin does not know, and a value outside its range.
+All five are optional. They go under `plugins.entries.small-hours.config`, for example with
+`openclaw config set plugins.entries.small-hours.config.notesTokens 8192 --strict-json`, or
+`openclaw config set plugins.entries.small-hours.config.longOutputs.enabled false --strict-json`.
+OpenClaw refuses a setting the plugin does not know, and a value outside its range.
 
 | Setting | Default | What it sets |
 |---|---|---|
 | `notesAttempts` | 3 | How many answers the model gets to give its notes before a clear goes on without them (1 to 10) |
 | `notesTokens` | 4096 | The most tokens of one answer with the notes (256 to 32,768). A model that thinks before it answers spends them on its thinking too: 8,192 in the tested configuration |
 | `laterChars` | 8000 | The most characters of the user's messages after the first that a clear hands over, the newest first. The first message is always handed over whole. `0` means the default |
-| `record` | `small-hours/record.jsonl` in the agent's folder | The file of the record. One file for every agent, where it is set. The environment variable `SMALL_HOURS_ENGINE_RECORD` names it too; the setting wins. A file named either way also gets a `registered` line each time the plugin is loaded |
+| `record` | `small-hours/record.jsonl` in the agent's folder | The file of the record. One file for every agent, where it is set. The environment variable `SMALL_HOURS_ENGINE_RECORD` names it too; the setting wins. A file named either way also gets a `registered` line and a `long outputs` line each time the plugin is loaded |
+| `longOutputs` | on | The keeping of long outputs, an object of five settings, each optional. `enabled`: `false` switches it off. `maxChars` (12000): an output longer than this is kept in a file, and the model gets at most this many characters of it (2,000 to 1,000,000; keep it below OpenClaw's own cut, 16,000 for windows under 100,000 tokens, or OpenClaw cuts what the plugin hands on). `tailChars` (3000): how many of those go to the output's last lines. `dir`: the folder of the files, `small-hours-outputs` in the system's folder for temporary files unless set. `keep` (200): how many such files are kept; the oldest are removed first |
 
 ## The record
 
@@ -218,6 +239,10 @@ version.
 | `NO CLEAR` | OpenClaw asked for a compaction and nothing was cleared | `why`: the model server did not answer, OpenClaw ended the compaction (raise `agents.defaults.compaction.timeoutSeconds`), or the session held no message of the user's (a session of OpenClaw's own, such as its background review: see "What it does not do") |
 | `assembled` | A request in which the cleared part went out as the one message: the first after a clear, and the first of every later turn | `handed` messages came from OpenClaw, the first `stands_for` of them went out as the one message, `sent` went to the model |
 | `registered` | The plugin was loaded. Written only to a file that `record` or the environment variable names | `mode` |
+| `long outputs` | The keeping of long outputs is on, with these settings. Written only to a file that `record` or the environment variable names | `maxChars`, `tailChars`, `keep`, `dir` |
+| `output kept` | A long output was kept in a file. Where neither `record` nor the environment variable names a file, these lines go to `record.jsonl` in the outputs' folder | `file`; `chars` and `lines` of the whole output; `shown_chars` of what the model was handed, and `shown_lines`, the lines shown from the top and from the end; `left_chars`, what only the file holds. No text of the output |
+| `OUTPUT NOT KEPT` | A long output could not be written to its file: the model got OpenClaw's own cut | `why`, and the folder `dir` |
+| `long outputs off`, `long outputs not kept` | `enabled` is `false`; or this OpenClaw offers no tool-result middleware | |
 | `THE CLEARED PART WAS NOT FOUND` | The plugin did not find the place of its last clear in what OpenClaw handed over, and sent all of it | It should not appear |
 | `ERROR` | A fault of the plugin's own | `where` and `error`. The turn goes on with what OpenClaw holds. It should not appear: please report it |
 | No line at all | The plugin is not in use, or nothing was cleared yet | The slot (`openclaw config get plugins.slots.contextEngine`); a session that does not run through the Gateway; a conversation that never came near the window; or a plugin that is named in the slot and not installed: OpenClaw then runs the turn with its own engine, and the Gateway's log says `Context engine "small-hours" degraded to "legacy"` |
@@ -227,11 +252,19 @@ notes; the state files beside it hold the same. Treat the folder like the conver
 plugin makes its folder with mode 0700 and its files with mode 0600, where the system has such
 rights. The record is never trimmed; it can be moved or deleted at any time.
 
+The files of long outputs hold what the commands printed: the plugin makes them with mode 0600, in a
+folder of mode 0700, and removes the oldest beyond `keep`. They are not removed when a session ends.
+
 ## What it does not do
 
 - **It does not work in `openclaw agent exec`.** That mode does not use a context engine.
-- **It does not cut what a tool returns.** OpenClaw's own cut applies: the beginning of a result, up
-  to 16,000 characters for a window below 100,000 tokens.
+- **It keeps the long outputs of `exec` and `process` alone.** A long result of any other tool is
+  cut by OpenClaw as before: its beginning, up to 16,000 characters for a window below 100,000
+  tokens.
+- **It does not make the `read` call possible where OpenClaw's file tools are held to the
+  workspace** (`tools.fs.workspaceOnly`, as OpenClaw's documentation describes it; not tried). The
+  model can still print the file with `exec`, or `longOutputs.dir` can name a folder inside the
+  workspace; keep that folder out of version control.
 - **It does not turn the model's thinking off for the notes.** A plugin cannot. A model that thinks
   writes its notes more slowly than through the proxy: one and a half to three minutes for one
   clear in the tested configuration.
@@ -261,7 +294,7 @@ rights. The record is never trimmed; it can be moved or deleted at any time.
 | What starts a clear | OpenClaw's own count, against the window it was told | Small Hours' limit, against the model server's count |
 | The notes | An answer of two fields, its shape named in `response_format` | A call of Small Hours' own tool, required, with thinking off for that request |
 | What a clear hands over of the user's | Every message, word for word, up to `laterChars` | The first message, and the messages sent with `small-hours tell` |
-| A long tool result | OpenClaw's cut: the beginning | Small Hours' cut: the beginning and the end, and how to get the rest |
+| A long tool result | Of `exec` and `process`: the beginning and the end, the whole in a file, and the `read` call for the rest. Of other tools: OpenClaw's cut, the beginning | Small Hours' cut: the beginning and the end, and how to get the rest |
 | Following and correcting a job | OpenClaw's interface | `small-hours watch` and `small-hours tell` |
 | The agent's own record | Whole | Whole; the agent is not told of a clear |
 
@@ -295,7 +328,7 @@ work.
 - **With a model:** Qwen3.8-27B at 4-bit quantization and a window of 65,536 tokens, on llama.cpp's
   `llama-server` with `--jinja`, under OpenClaw 2026.10.10 through its Gateway, with OpenClaw's
   tools cut down to five by
-  [its own settings](https://github.com/moss-n/small-hours/blob/v0.6.0/examples/openclaw-plugin/smaller-prompt.json).
+  [its own settings](https://github.com/moss-n/small-hours/blob/v0.7.0/examples/openclaw-plugin/smaller-prompt.json).
   One short job, and one job of twelve steps that ran for 97 minutes to its end: every clear came
   in the middle of the work, and each time the notes came at the first request. Each job was given
   in one message. In those two jobs the plugin was loaded from a folder named in
@@ -309,12 +342,18 @@ work.
   into the chat, a turn of 48 commands with four clears that came by themselves, a message sent
   while that turn ran, a turn stopped from the page, a reload of the page, and OpenClaw's
   background review of that session.
+- **Long outputs, with a stand-in for the model:** OpenClaw 2026.10.10 through its Gateway, with
+  the plugin in the context-engine slot: commands whose output was longer than `maxChars`. The file
+  held the whole output, and the request that reached the stand-in held the output's first lines,
+  the line in the middle and its last lines in the place of OpenClaw's own cut. With a real model,
+  not yet.
 - **Without OpenClaw:** `node tests/test_openclaw_plugin.mjs`, in the repository, runs the plugin's
   code against a pretend OpenClaw
-  ([the checks](https://github.com/moss-n/small-hours/blob/v0.6.0/tests/test_openclaw_plugin.mjs)).
+  ([the checks](https://github.com/moss-n/small-hours/blob/v0.7.0/tests/test_openclaw_plugin.mjs)).
   It needs Node 20 or later and nothing else; it has been run with Node 22 on Windows and Node 24
   on Linux.
-- **Not tested:** OpenClaw's chat page with a real model, and its apps; a session with several
+- **Not tested:** a real model reading on in a long output that the plugin kept; OpenClaw's chat
+  page with a real model, and its apps; a session with several
   messages of the user's, or a message sent while a turn runs, with a real model; pictures; more
   than one agent, and sub-agents; a model server other than llama.cpp's, in
   particular one that ignores `response_format`; the providers for local model servers that
@@ -323,5 +362,5 @@ work.
 
 ## License
 
-MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.6.0/LICENSE); a copy lies beside
+MIT. See [LICENSE](https://github.com/moss-n/small-hours/blob/v0.7.0/LICENSE); a copy lies beside
 this file.
