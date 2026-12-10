@@ -11,7 +11,8 @@ before 1.0.0, a minor version may change a setting or a behaviour.
   compaction, the plugin asks the model for its notes, and from then on the model is sent one
   message in place of what came before: what the user wrote, word for word, the notes, and the next
   action. OpenClaw's own record of the conversation is not changed. It works in sessions that run
-  through OpenClaw's Gateway, and has been tested with OpenClaw 2026.10.10. Its page,
+  through OpenClaw's Gateway, and has been tested with OpenClaw 2026.10.10: with a model from the
+  command line, and with a stand-in for one in OpenClaw's chat page. Its page,
   `openclaw-plugin/README.md`, says what it does, what it does not do, and how it differs from the
   proxy. Its checks are `tests/test_openclaw_plugin.mjs`, which needs Node 20 or later and nothing
   else; the Python tests run them where Node is found.

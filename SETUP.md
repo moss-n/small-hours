@@ -47,7 +47,7 @@ what it changes:
 
 | The agent | The way | Sections |
 |---|---|---|
-| OpenClaw, in sessions that run through its Gateway: `openclaw agent` from the command line `[model]`, and its chat and its apps `[docs]` | The plugin | 0, 1 |
+| OpenClaw, in sessions that run through its Gateway: `openclaw agent` from the command line `[model]`, its chat page `[stand-in]`, and its apps `[docs]` | The plugin | 0, 1 |
 | OpenClaw's headless one-shot, `openclaw agent exec` | The proxy | 0, 2, 3 |
 | Pi | The proxy | 0, 2, 4 |
 | OpenCode | The proxy | 0, 2, 5 |
@@ -225,6 +225,7 @@ range (`must not have additional properties`, `must be >= 1`) `[stand-in]`.
 | `agents.defaults.compaction.timeoutSeconds` left out | OpenClaw ends a compaction after 180 seconds `[docs]`, and the request for the notes with it: nothing is cleared, the turn ends, and OpenClaw says `Auto-compaction timed out before the next model request.` The plugin's record then holds `NO CLEAR`, and its `why` begins "OpenClaw ended the compaction after" `[stand-in]`, tried with a shorter limit. One clear took one and a half to three minutes in the tested configuration `[model]` |
 | `notesTokens` (the example sets 8192; the plugin's default is 4096) | A model that thinks before it answers spends these tokens on its thinking too. An answer cut off before its notes is asked for again, and after `notesAttempts` answers without notes the clear goes on without them: `CLEAR WITHOUT NOTES` in the record `[stand-in]` |
 | `agents.defaults.heartbeat.every` (the example sets `0m`) | OpenClaw starts a turn of its own every 30 minutes `[docs]`. On one local model server that turn and the job wait for each other |
+| `skills.workshop.autonomous.mode` (OpenClaw's default is `auto`; the example leaves it alone) | After ten of the model's steps in a session, and 30 seconds with no turn running, OpenClaw reviews the conversation in the background to learn skills from it: one more run of the model `[docs]`. The review is handed OpenClaw's whole record of the conversation, not what the model was last sent. Where that is more than the line for a clear, OpenClaw asks the plugin to compact the review's own session, which holds no message of the user's: nothing is cleared, and the review ends before any request to the model, with `skill experience review failed` in the Gateway's log and `NO CLEAR` in the plugin's record. The session that was reviewed goes on as before `[stand-in]`. `openclaw config set skills.workshop.autonomous.mode off` stops the reviews `[docs]` |
 | `tools.exec.timeoutSeconds` (the example sets 10800) | OpenClaw ends a command of the agent's after 1,800 seconds `[docs]`. The example gives a command three hours |
 | The provider's `timeoutSeconds` (the example sets 900) | OpenClaw gives up on a local model server that sends nothing for 300 seconds `[docs]`. A model that reads a full window before its first word can take longer |
 
@@ -303,7 +304,7 @@ full, so everything before this message has been CLEARED on purpose".
 | The record | Means |
 |---|---|
 | No file, or no new line | The plugin is not in use: step 1.2's check, step 1.5, and the Gateway's log for `degraded to "legacy"`. Or the session did not run through the Gateway |
-| `NO CLEAR` | Nothing was cleared. Its `why` says which: the model server did not answer, OpenClaw ended the compaction (step 1.3), or the session held no message of the user's |
+| `NO CLEAR` | Nothing was cleared. Its `why` says which: the model server did not answer, OpenClaw ended the compaction (step 1.3), or the session held no message of the user's (a session of OpenClaw's own, such as its background review: step 1.3's table) |
 | `CLEAR WITHOUT NOTES` | The model answered `notesAttempts` times without notes. `answer_begins` in the `notes asked` lines shows how each answer began; raise `notesTokens` where they were cut off |
 
 In a long session nothing is asked for by hand: the `clear` lines come by themselves, with
@@ -548,10 +549,11 @@ has a template for it and says what makes one work.
 | | With the plugin | With the proxy |
 |---|---|---|
 | Start | Nothing to start. Give the job to a new OpenClaw session: in OpenClaw's chat, or with `openclaw agent --session-id NAME --message-file TASK.md --timeout SECONDS` (from the command line OpenClaw ends a turn after 600 seconds unless `--timeout` says otherwise; a turn from its chat has 48 hours `[docs]`) | Start Small Hours (step 2.4), then the agent with the job as its first message |
-| What you write later | Kept: every clear hands your messages back, word for word, the newest that fit into `laterChars` characters | Reaches the model, and is gone after the next clear. A message sent with `small-hours tell` is kept |
+| What you write later | Kept: every clear hands your messages back, word for word, the newest that fit into `laterChars` characters. A message sent from OpenClaw's chat page while a turn runs reaches the model with its next request, and is kept like the others `[stand-in]` | Reaches the model, and is gone after the next clear. A message sent with `small-hours tell` is kept |
 | What the model wrote in the chat | Not kept, beyond what its notes hold. Have it write a plan into a file before it starts, and work from the file | The same |
-| Follow it | OpenClaw's interface shows the whole session: the plugin never changes OpenClaw's record | `small-hours watch` |
-| Each clear | A line in the plugin's record (step 1.6) | A line on Small Hours' console and in its record |
+| Follow it | OpenClaw's interface shows the whole session: the plugin never changes OpenClaw's record. Its chat page showed every message and every command of a session after four clears, also after a reload `[stand-in]` | `small-hours watch` |
+| Each clear | A line in the plugin's record (step 1.6). In the chat page, `/compact` is answered with `Context compacted`; a clear that came by itself left no mark there `[stand-in]` | A line on Small Hours' console and in its record |
+| Stop a turn | The chat page's stop button ends the turn, and the session goes on with your next message `[stand-in]` | The agent's own way |
 
 When the agent stops, run the job's checks yourself: the model stops when it believes it is done.
 
@@ -598,13 +600,17 @@ on llama.cpp's `llama-server` with `--jinja`. This is one configuration, not a b
   mark, in OpenClaw 2026.10.10: the install with and without its flags, with and without a Gateway running,
   linked, and a second time over itself; both example files, and OpenClaw as it comes; a compaction
   asked for by hand, and clears that came by themselves; sessions with several messages of the
-  user's; a restart of the Gateway in the middle of a session; the step left out; the removal.
+  user's; a restart of the Gateway in the middle of a session; the step left out; the removal. And
+  in OpenClaw's chat page, with OpenClaw as it comes and the first example file: a session's
+  messages, `/compact` typed into the chat, a turn of 48 commands with four clears that came by
+  themselves, a message sent while that turn ran, a turn stopped from the page, a reload of the
+  page, and OpenClaw's background review of that session (step 1.3's table).
 - **The proxy, with the model:** Pi 1.6.0 and OpenCode 2.3.2, on the same job of twelve steps: 78
   and 104 minutes, each to its end.
 - **The proxy in front of OpenClaw:** with a stand-in for the model only, in OpenClaw 2026.10.10,
   both through `openclaw agent exec` and through the Gateway.
-- **Not tried:** an OpenClaw other than 2026.10.10; OpenClaw's chat page, and `/compact` typed into
-  a chat (every session here was started from the command line); a session with several messages
-  of the user's, with a real model; OpenClaw installed any other way than from its container image,
-  and OpenClaw on macOS or Windows; a model server other than llama.cpp's for a real job; a third
-  agent behind the proxy.
+- **Not tried:** an OpenClaw other than 2026.10.10; OpenClaw's chat page with a real model (every
+  session with the model was started from the command line), and its apps; a session with several
+  messages of the user's, or a message sent while a turn runs, with a real model; OpenClaw
+  installed any other way than from its container image, and OpenClaw on macOS or Windows; a model
+  server other than llama.cpp's for a real job; a third agent behind the proxy.

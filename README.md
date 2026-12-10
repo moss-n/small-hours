@@ -32,7 +32,7 @@ Both are under the MIT license.
 
 | The way | For | What you set up | How far it has been tried |
 |---|---|---|---|
-| **The plugin** | OpenClaw, in sessions that run through its Gateway | Install the plugin's folder with `openclaw plugins install`. Tell OpenClaw the context window the model really has, and give it more time for a compaction | With a model, started from the command line (`openclaw agent`): a job of twelve steps, 97 minutes, to its end. Not yet from OpenClaw's chat |
+| **The plugin** | OpenClaw, in sessions that run through its Gateway | Install the plugin's folder with `openclaw plugins install`. Tell OpenClaw the context window the model really has, and give it more time for a compaction | With a model, started from the command line (`openclaw agent`): a job of twelve steps, 97 minutes, to its end. In OpenClaw's chat page: with a stand-in for the model only |
 | **The proxy in front of Pi or OpenCode** | Pi, OpenCode | Install Small Hours and start it in front of the model server. Point the agent at it, and turn off the agent's own compaction | With a model: the same job, 78 and 104 minutes, each to its end |
 | **The proxy in front of OpenClaw** | OpenClaw's headless one-shot, `openclaw agent exec`, which uses no context engine and so not the plugin | The same, and tell OpenClaw a context window that its own count never reaches | With a stand-in for the model only |
 | **The proxy in front of another agent** | An agent that uses the Chat Completions API with an address of your choice, sends its whole history with every request, and whose own compaction can be turned off | The same as for Pi | With no third agent yet |

@@ -129,6 +129,15 @@ OpenClaw's interface shows the session as it always does, all of it, because the
 changes OpenClaw's record. The plugin adds nothing to the interface: each clear is a line in its
 record (below).
 
+In OpenClaw's chat page this has been tried with a stand-in for the model, not yet with a model. A
+session started there was handled like any other. `/compact` typed into the chat was a clear by the
+plugin, and the page answered `Context compacted`. A clear that came by itself in the middle of a
+turn left no mark in the chat, and the turn went on. A message sent while a turn ran reached the
+model with its next request, and every later clear handed it back with the others. The page's stop
+button ended a turn, and the session went on with the next message. After four clears, and after a
+reload, the page showed every message and every command of the session, and its context indicator
+counted what the model was last sent against the line for a clear.
+
 From the command line, a job is one turn of a session:
 `openclaw agent --session-id NAME --message-file TASK.md --timeout SECONDS`. Give `--timeout` the
 time the job may take: by OpenClaw's documentation, a turn started this way is ended after 600
@@ -204,9 +213,9 @@ version.
 | Line | Means | Look for |
 |---|---|---|
 | `notes asked` | One request for the notes | `"answered": true` and `"notes": true` at `"attempt": 1`. `level` is 0 for the whole conversation, 1 and 2 for the smaller forms. `seconds` is how long the model took over it, which is most of what a clear costs. Where the answer held no notes, `answer_begins` shows how it began and `stop` how it ended; `error` holds a refusal |
-| `clear` | A clear, with notes | `clear` is its number in the session. `trigger` says who asked: `budget` is OpenClaw by itself, `manual` its user. `tokens_by_openclaw` is OpenClaw's count before it and `budget` the line it was held against. `handoff` is the message the model is sent in place of the cleared part, whole |
+| `clear` | A clear, with notes | `clear` is its number in the session. `trigger` says who asked: `budget` is OpenClaw by itself, `manual` its user. `tokens_by_openclaw` is OpenClaw's count before it and `budget` the line it was held against. `handoff` is the message the model is sent in place of the cleared part, whole. OpenClaw sends it the way it sends a message of the user's: in a session from its chat page, with a time stamp before it and a line about its runtime after it |
 | `CLEAR WITHOUT NOTES` | A clear after `notesAttempts` answers without notes | `why`. Many of these: raise `notesTokens`, and read `answer_begins` in the `notes asked` lines before it |
-| `NO CLEAR` | OpenClaw asked for a compaction and nothing was cleared | `why`: the model server did not answer, OpenClaw ended the compaction (raise `agents.defaults.compaction.timeoutSeconds`), or the session held no message of the user's |
+| `NO CLEAR` | OpenClaw asked for a compaction and nothing was cleared | `why`: the model server did not answer, OpenClaw ended the compaction (raise `agents.defaults.compaction.timeoutSeconds`), or the session held no message of the user's (a session of OpenClaw's own, such as its background review: see "What it does not do") |
 | `assembled` | A request in which the cleared part went out as the one message: the first after a clear, and the first of every later turn | `handed` messages came from OpenClaw, the first `stands_for` of them went out as the one message, `sent` went to the model |
 | `registered` | The plugin was loaded. Written only to a file that `record` or the environment variable names | `mode` |
 | `THE CLEARED PART WAS NOT FOUND` | The plugin did not find the place of its last clear in what OpenClaw handed over, and sent all of it | It should not appear |
@@ -228,6 +237,16 @@ rights. The record is never trimmed; it can be moved or deleted at any time.
   clear in the tested configuration.
 - **It does not carry pictures across a clear.** A picture before a clear is no longer sent after
   it, and the request for the notes holds "[a picture]" in its place. Not tested.
+- **It does not serve OpenClaw's background review of a long session.** After ten of the model's
+  steps in a session, OpenClaw reviews the conversation in the background, to learn skills from it
+  (`skills.workshop.autonomous.mode`, `auto` unless set otherwise). The review is handed OpenClaw's
+  whole record of the conversation, not what the model was last sent. Where that is more than the
+  line for a clear, OpenClaw asks the plugin to compact the review's own session, which holds no
+  message of the user's: nothing is cleared, and the review ends before any request to the model.
+  The Gateway's log then says `skill experience review failed`, and the record holds `NO CLEAR`
+  lines for a session named after the review. The session that was reviewed is not touched, and
+  goes on. Seen with a stand-in for the model.
+  `openclaw config set skills.workshop.autonomous.mode off` stops the reviews.
 - **It has no view and no inbox of its own.** OpenClaw's interface shows the session, and a message
   reaches the model the way OpenClaw takes messages. The proxy's `small-hours watch`, `tell` and
   `sessions` have no part in it.
@@ -286,15 +305,18 @@ work.
   above, OpenClaw with every tool it comes with, a compaction asked for by hand and clears that
   came by themselves, sessions with several messages of the user's, requests for the notes that
   were refused, answered without notes, cut off or too slow for OpenClaw's time limit, a restart
-  of the Gateway, and the removal.
+  of the Gateway, and the removal. In OpenClaw's chat page: a session's messages, `/compact` typed
+  into the chat, a turn of 48 commands with four clears that came by themselves, a message sent
+  while that turn ran, a turn stopped from the page, a reload of the page, and OpenClaw's
+  background review of that session.
 - **Without OpenClaw:** `node tests/test_openclaw_plugin.mjs`, in the repository, runs the plugin's
   code against a pretend OpenClaw
   ([the checks](https://github.com/moss-n/small-hours/blob/v0.6.0/tests/test_openclaw_plugin.mjs)).
   It needs Node 20 or later and nothing else; it has been run with Node 22 on Windows and Node 24
   on Linux.
-- **Not tested:** OpenClaw's chat page with the plugin, and `/compact` typed into a chat; a session
-  with several messages of the user's, with a real model; a message sent while a turn runs;
-  pictures; more than one agent, and sub-agents; a model server other than llama.cpp's, in
+- **Not tested:** OpenClaw's chat page with a real model, and its apps; a session with several
+  messages of the user's, or a message sent while a turn runs, with a real model; pictures; more
+  than one agent, and sub-agents; a model server other than llama.cpp's, in
   particular one that ignores `response_format`; the providers for local model servers that
   OpenClaw comes with; any OpenClaw other than 2026.10.10; OpenClaw installed any other way than
   from its container image, and OpenClaw on macOS or Windows.
