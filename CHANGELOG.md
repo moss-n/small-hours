@@ -3,7 +3,7 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
-## 0.6.0 (not released)
+## 0.6.0 (2026-12-09)
 
 - **A plugin for OpenClaw.** The folder `openclaw-plugin/` holds the method as a plugin for
   OpenClaw's context-engine slot: one JavaScript file with no dependency, installed with
