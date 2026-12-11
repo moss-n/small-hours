@@ -386,7 +386,10 @@ measured.
 - **The plugin:** the same model, model server and job, with OpenClaw 2026.10.10 through its
   Gateway, in a container with no network access except to the model server, and OpenClaw's tools
   cut down to five by its own settings. The job ran for 97 minutes, to its end, with five clears;
-  each time the notes came at the first request.
+  each time the notes came at the first request. In a second job, of reading a repository and
+  writing a report (32 minutes, to its end), three outputs were longer than the plugin's
+  `longOutputs.maxChars` and kept whole, and in two of them the model read the next piece with the
+  `read` call it was handed.
 
 By the end, Pi and OpenCode were each sending more than a megabyte of history with every request,
 five to seven times what the context window holds; the model server never received more than the

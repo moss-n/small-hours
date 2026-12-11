@@ -342,18 +342,21 @@ work.
   into the chat, a turn of 48 commands with four clears that came by themselves, a message sent
   while that turn ran, a turn stopped from the page, a reload of the page, and OpenClaw's
   background review of that session.
+- **Long outputs, with a model:** the same model, model server and OpenClaw, with the same five
+  tools and the plugin loaded from a folder, in one job of reading a repository and writing a
+  report, which ran for 32 minutes to its end. Three outputs were longer than `maxChars` and kept
+  whole; in two of them the model read the next piece with the `read` call it was handed, and in
+  the third it did not read on.
 - **Long outputs, with a stand-in for the model:** OpenClaw 2026.10.10 through its Gateway, with
   the plugin in the context-engine slot: commands whose output was longer than `maxChars`. The file
   held the whole output, and the request that reached the stand-in held the output's first lines,
-  the line in the middle and its last lines in the place of OpenClaw's own cut. With a real model,
-  not yet.
+  the line in the middle and its last lines in the place of OpenClaw's own cut.
 - **Without OpenClaw:** `node tests/test_openclaw_plugin.mjs`, in the repository, runs the plugin's
   code against a pretend OpenClaw
   ([the checks](https://github.com/moss-n/small-hours/blob/v0.7.0/tests/test_openclaw_plugin.mjs)).
   It needs Node 20 or later and nothing else; it has been run with Node 22 on Windows and Node 24
   on Linux.
-- **Not tested:** a real model reading on in a long output that the plugin kept; OpenClaw's chat
-  page with a real model, and its apps; a session with several
+- **Not tested:** OpenClaw's chat page with a real model, and its apps; a session with several
   messages of the user's, or a message sent while a turn runs, with a real model; pictures; more
   than one agent, and sub-agents; a model server other than llama.cpp's, in
   particular one that ignores `response_format`; the providers for local model servers that

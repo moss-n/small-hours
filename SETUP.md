@@ -218,9 +218,9 @@ range (`must not have additional properties`, `must be >= 1`) `[stand-in]`.
 
 A long output of a command needs no setting: the plugin keeps the whole of a result of `exec` or
 `process` longer than 12,000 characters in a file, and hands the model its first and last lines and
-the `read` call for the rest, in the place of OpenClaw's own cut `[stand-in]`. OpenClaw lets a
-plugin do this only where the plugin is enabled on purpose; being named in the context-engine slot
-counts `[docs]`. To switch it off:
+the `read` call for the rest, in the place of OpenClaw's own cut `[stand-in]`; the model read the
+next piece with that call `[model]`. OpenClaw lets a plugin do this only where the plugin is
+enabled on purpose; being named in the context-engine slot counts `[docs]`. To switch it off:
 `openclaw config set plugins.entries.small-hours.config.longOutputs.enabled false --strict-json`.
 
 **If skipped or wrong:**
@@ -613,9 +613,13 @@ on llama.cpp's `llama-server` with `--jinja`. This is one configuration, not a b
   messages, `/compact` typed into the chat, a turn of 48 commands with four clears that came by
   themselves, a message sent while that turn ran, a turn stopped from the page, a reload of the
   page, and OpenClaw's background review of that session (step 1.3's table).
+- **Long outputs (the plugin), with the model:** OpenClaw as above, in one job of reading a
+  repository and writing a report, 32 minutes to its end: three outputs were longer than
+  `maxChars` and kept whole, and in two of them the model read the next piece with the `read` call
+  it was handed.
 - **Long outputs (the plugin), with a stand-in for the model:** in OpenClaw 2026.10.10 through its
   Gateway, with the plugin in the context-engine slot: an output longer than `maxChars` kept whole
-  in a file, and what reached the model in its place. Not yet with a real model.
+  in a file, and what reached the model in its place.
 - **The proxy, with the model:** Pi 1.6.0 and OpenCode 2.3.2, on the same job of twelve steps: 78
   and 104 minutes, each to its end.
 - **The proxy in front of OpenClaw:** with a stand-in for the model only, in OpenClaw 2026.10.10,

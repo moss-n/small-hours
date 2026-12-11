@@ -20,7 +20,7 @@ before 1.0.0, a minor version may change a setting or a behaviour.
   made readable by their owner alone, like the rest of what the plugin keeps. The manifest declares
   the tool-result contract (`contracts.agentToolResultMiddleware`), which OpenClaw grants a plugin
   named in its context-engine slot. The line in the middle of a kept output is a new text the model
-  reads.
+  reads. Tested with OpenClaw 2026.10.10, with a model and with a stand-in for one.
 - The proxy is unchanged; its version moves with the plugin's.
 
 ## 0.6.0 (2026-12-09)
