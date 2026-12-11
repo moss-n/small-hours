@@ -3,7 +3,7 @@
 Notable changes to Small Hours, newest first. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0, a minor version may change a setting or a behaviour.
 
-## 0.7.0
+## 0.7.0 (2026-12-11)
 
 - **The plugin keeps a long output whole.** OpenClaw cuts what a tool hands back to a share of the
   model's window (16,000 characters for windows under 100,000 tokens) and keeps only the
