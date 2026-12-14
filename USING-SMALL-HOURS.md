@@ -607,9 +607,9 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
   llama.cpp, that is the server holding the model to the call. Ollama holds it to nothing, and a
   model of 9 billion parameters still wrote them at the first attempt each time, in the short
   synthetic job of `small-hours-try`. The exception: in one job of three hours with a 35B model,
-  three of the 28 requests for notes were cut off at the end of the window while the model was
-  still writing, and the smaller request that follows (section 1) held each time. Each cost about
-  four minutes.
+  at three of the 28 clears the request for notes was cut off at the end of the window while the
+  model was still writing, and the smaller request that follows (section 1) held each time. Each
+  cost about four minutes.
 - **Whether it beats the agent's own compaction depends on the job.** Measured with Pi, each job
   once each way: level on a job of small steps, slower on a job that goes item by item and keeps a
   ledger, and the difference between a written program and no file on a job whose every step has

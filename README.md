@@ -66,9 +66,9 @@ of an existing application, in ten steps that each have a check.
   the application. In the three hours it was given, the model took four of the ten steps through
   their checks one after another and was at work on the fifth when the time was up. It did not
   finish the job, and with the fifth step half done, only the first step's check passed at that
-  moment. 35% of the model's time went into notes. A request for them took one to four minutes,
-  and about as long late in the job as early: 103 seconds on average in the first third of the
-  job's 28 clears, 117 in the last.
+  moment. 35% of the model's time went into notes, over 28 clears. A request for them took one to
+  four minutes, and about as long late in the job as early: 103 seconds on average over the first
+  ten requests, 117 over the last ten.
 
 **Why.** An agent's compaction keeps the newest part of the conversation and a summary, and each
 summary has to carry what the one before it carried. On a job that has to read much, what was read
@@ -465,9 +465,9 @@ Against the agent's own compaction, each job once each way:
   items; Small Hours finished in 135 minutes and found 12 of 14. Summaries took 57% of the model's
   time, notes 42%.
 - **A 3D model of a machine from its published documents,** ten steps with checks, pictures of the
-  drawings read by the model, at most three hours: the results are under "When to use it". Three of
-  the 28 requests for notes in that job were cut off at the end of the window while the model was
-  still writing; the smaller request that follows held each time.
+  drawings read by the model, at most three hours: the results are under "When to use it". At three
+  of that job's 28 clears, the request for notes was cut off at the end of the window while the
+  model was still writing; the smaller request that follows held each time.
 - **An earlier, smaller job of that kind with the 27B model:** Pi's own compaction wrote no file in
   45 minutes, when it was stopped.
 - **The plugin against OpenClaw's own compaction,** the job of tests with the 35B model: the plugin
