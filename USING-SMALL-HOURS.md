@@ -101,7 +101,7 @@ whether it is a guarantee (the code does it) or a hope (the model has to).
   the model its call with the result "Not run". After the last attempt Small Hours forwards the
   agent's request without a clear and asks again at the next request. A request for the notes that
   does not fit the window does not count as an attempt (see below). *Guarantee. In testing, the
-  first attempt was always enough, with llama.cpp and with Ollama.*
+  model called the tool at the first attempt every time, with llama.cpp and with Ollama.*
 - **A streaming agent hears from Small Hours while it waits.** The notes take half a minute to
   several minutes, and the agent's request waits for them. When the agent asked for a streamed
   response, it receives a line every `SMALL_HOURS_KEEPALIVE` seconds (10) that event-stream readers
@@ -603,18 +603,24 @@ VRAM in total, one model server (llama.cpp with `--jinja`), and two agents (Pi 1
 - **A clear costs one request**, half a minute to two minutes in this configuration: the model reads
   its whole context once more and writes the notes. In the long jobs, clears took a tenth to a
   seventh of the total time.
-- **The notes came at the first attempt** at every clear in testing. With llama.cpp, that is the
-  server holding the model to the call. Ollama holds it to nothing, and a model of 9 billion
-  parameters still wrote them at the first attempt each time, in the short synthetic job of
-  `small-hours-try`.
+- **The notes came at the first attempt** at every clear in testing, with one exception. With
+  llama.cpp, that is the server holding the model to the call. Ollama holds it to nothing, and a
+  model of 9 billion parameters still wrote them at the first attempt each time, in the short
+  synthetic job of `small-hours-try`. The exception: in one job of three hours with a 35B model,
+  three of the 28 requests for notes were cut off at the end of the window while the model was
+  still writing, and the smaller request that follows (section 1) held each time. Each cost about
+  four minutes.
+- **Whether it beats the agent's own compaction depends on the job.** Measured with Pi, each job
+  once each way: level on a job of small steps, slower on a job that goes item by item and keeps a
+  ledger, and the difference between a written program and no file on a job whose every step has
+  to read much. The README's "When to use it" has the numbers and how to tell which job you have.
 - **The model stops when its checks pass**, and does no more than they require (section 3).
 - **Not tested:** macOS, a real job on a model server other than llama.cpp (Ollama has had the
   synthetic job only; LM Studio and vLLM nothing but the stub model server of the tests, which
   answers as their documentation and error messages describe), a third agent with a model (OpenClaw
   2026.10.10 behind the proxy has been run against a stand-in for the model only; its plugin, which
   is not the proxy, has run the long job with the model: the README's tested configuration), a job
-  of more than two hours, a person typing in the middle, two sessions at once, an agent that
-  returns pictures. A restart in the middle of a job, the keep-alive lines, and the views and
+  of more than three hours, a person typing in the middle, two sessions at once. A restart in the middle of a job, the keep-alive lines, and the views and
   messages of `small-hours watch` and `small-hours tell` have been tested against the stub model
   server of the tests only, not yet with Pi, OpenCode and a real model: whether a model keeps to
   such a message through a job is not yet known.

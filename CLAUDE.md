@@ -9,8 +9,9 @@ OpenAI-compatible model server. README.md says what it does, USING-SMALL-HOURS.m
   messages and tags are read by strangers. Write them for a user of the program: what it does, what
   changed and why it matters to them. Never mention a particular machine, network, deployment or
   run, or anyone's private details. The one exception is the configuration Small Hours was tested
-  in (the README's "Tested configuration" and USING-SMALL-HOURS.md, section 6): plain lines on the
-  hardware, versions and settings, and what the runs showed; no tables of runs.
+  in (the README's "When to use it" and "Tested configuration", and USING-SMALL-HOURS.md, section
+  6): plain lines on the hardware, versions and settings, the kind of job, and what the runs showed;
+  no tables of runs.
 - **Standard library only, Python 3.9 or later.** No third-party imports in `small_hours.py`,
   `small_hours_try.py` or the tests.
 - **Behaviour and documentation move together.** README.md and USING-SMALL-HOURS.md describe what

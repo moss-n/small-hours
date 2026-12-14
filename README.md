@@ -30,6 +30,62 @@ It comes in two forms, which do the same at their core:
 
 Both are under the MIT license.
 
+## When to use it
+
+Small Hours is not a better compaction for every job. Where an agent's own compaction keeps up, it
+adds nothing. On one kind of job it was the difference between a result and none.
+
+**Use it when all three hold:**
+
+- **The context window is small:** tens of thousands of tokens, as with a model served on one or
+  two consumer GPUs.
+- **The job is long:** an hour or more of the model's work in one session.
+- **Each step has to take in a lot before it can act,** and no search or script can do that
+  reading for the model: building something from reference documents, writing a new module after
+  the pattern of an existing one, working against a long specification or a long checker.
+
+**You do not need it when:**
+
+- **The steps are small.** When a model writes unit tests file by file, a request adds a few
+  hundred tokens, and the agent's own compaction has room to work in. In testing, Pi's own
+  compaction and Small Hours finished such a job with the same result in the same time.
+- **The job goes item by item and keeps its progress in files,** such as an audit that fills a
+  ledger. The model can then work from the files. In testing, Pi's own compaction was the faster
+  of the two there, 78 minutes against 135, because after a clear the model reads again what it
+  needs; Small Hours found slightly more.
+
+**How much, on the kind of job it is for.** One job, run once each way with the same agent, model
+and context window of 65,536 tokens (the details are under "Tested configuration"): a 3D model of
+a machine, built part by part from its published drawings, manual and parts list as a new module
+of an existing application, in ten steps that each have a check.
+
+- **With Pi's own compaction,** no file was written. Each summary took longer than the one before,
+  32 seconds the first and 383 the last, and 87% of the model's time went into summaries. After 108
+  minutes the window was full and the session ended by itself.
+- **With Small Hours,** the module was written: thirteen files, a model of 94 parts that loads in
+  the application. In the three hours it was given, the model took four of the ten steps through
+  their checks one after another and was at work on the fifth when the time was up. It did not
+  finish the job, and with the fifth step half done, only the first step's check passed at that
+  moment. 35% of the model's time went into notes. A request for them took one to four minutes,
+  and about as long late in the job as early: 103 seconds on average in the first third of the
+  job's 28 clears, 117 in the last.
+
+**Why.** An agent's compaction keeps the newest part of the conversation and a summary, and each
+summary has to carry what the one before it carried. On a job that has to read much, what was read
+ends up in the summary: the summary grows, the room that is left after a compaction shrinks, and
+each compaction takes longer, until nothing else fits. Small Hours hands back the task, the notes
+and the next step, and nothing else. Nothing piles up, so the room after a clear is the same late
+in the job as early.
+
+**How to tell which kind of job you have.** In the agent's own log: each compaction takes longer
+than the last; the context right after a compaction is already close to the threshold; the same
+files are read again and again; no file is written between two compactions.
+
+**The price.** What was read is gone after a clear, and the model reads again what it needs: in
+the audit above it took in about ten times as many tokens as with the agent's own compaction. And
+one step, its reading and its doing together, has to fit between two clears: about 30,000 to
+40,000 tokens at a limit of 49,152, depending on the length of the task and of the notes.
+
 ## Ways to run it
 
 | The way | For | What you set up | How far it has been tried |
@@ -366,8 +422,9 @@ The first two hold for the plugin as well, where the fixed form is an answer of 
 shape the request names; the last two are the proxy's. With the plugin, the user's later messages
 go back to the model verbatim as well, the newest that fit into a set number of characters.
 
-How the results compare with a particular agent's own compaction on the same job has not been
-measured.
+How the results compare with an agent's own compaction on the same job has been measured with Pi
+on three kinds of job, and with OpenClaw on one: "When to use it" says what came of it, and
+"Tested configuration" has each job. With other agents it has not been measured.
 
 ## Tested configuration
 
@@ -394,6 +451,28 @@ measured.
 By the end, Pi and OpenCode were each sending more than a megabyte of history with every request,
 five to seven times what the context window holds; the model server never received more than the
 limit.
+
+Against the agent's own compaction, each job once each way:
+
+- **Model and agent:** Qwen4-35B-A3B at a 3-bit quantization, about 75 tokens per second, with the
+  same context window, model server, GPUs and deployment; Pi 1.6.0, once with its own compaction as
+  it comes (it compacts at 49,152 tokens and keeps the newest 20,000) and once behind the proxy with
+  a limit of 49,152.
+- **The job of tests above:** both finished all twelve steps in 38 minutes, and the tests each
+  wrote noticed the same number of planted faults, 153 of 260.
+- **An audit of a repository,** file by file and through its history, in twelve steps, with the
+  findings kept in a ledger: Pi's own compaction finished in 78 minutes and found 10 of 14 planted
+  items; Small Hours finished in 135 minutes and found 12 of 14. Summaries took 57% of the model's
+  time, notes 42%.
+- **A 3D model of a machine from its published documents,** ten steps with checks, pictures of the
+  drawings read by the model, at most three hours: the results are under "When to use it". Three of
+  the 28 requests for notes in that job were cut off at the end of the window while the model was
+  still writing; the smaller request that follows held each time.
+- **An earlier, smaller job of that kind with the 27B model:** Pi's own compaction wrote no file in
+  45 minutes, when it was stopped.
+- **The plugin against OpenClaw's own compaction,** the job of tests with the 35B model: the plugin
+  finished all twelve steps, OpenClaw's own compaction eleven, and the tests they wrote noticed 144
+  and 140 of the 260 planted faults. A clear took 49 to 80 seconds, a compaction 125 to 158.
 
 This is one configuration, not a benchmark, and each job was run once in each form. With Ollama,
 only the self-test has been run. The proxy in front of OpenClaw has been run with a stand-in for
